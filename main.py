@@ -14,11 +14,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.11.28"
+APP_VERSION = "2026.11.28.1"
 APP_CHANGELOG: List[str] = [
-    "关闭一键部署 / 克隆实例的自动更新，改为面板内自主查看更新提示",
-    "支持导出 KEEP_ALIVE_URL 环境变量（支持填 auto 自动识别），手动更新不再丢保活",
-    "修复流式 429 报错被吞、Vertex 404 机房自动跳过及 global 短退避重试",
+    "gemini-4-hydrogen 已开放免费层级：优先走免费/通用池（节省赠金），成本估算按 Flash 档位计费",
+    "Flash 高峰自动接力链新增 gemini-4-hydrogen，可与 3.8/3.7/3.6/3.5 Flash 互相接力兜底（不影响 Pro/Argon/Carbon/Neon）",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -44,6 +43,7 @@ VERTEX_REGIONS: List[Tuple[str, str]] = [
 ]
 
 FLASH_FALLBACK_CHAIN: List[str] = [
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
@@ -82,7 +82,7 @@ def build_model_cascade(model_name: str, enabled: bool) -> List[str]:
     low = clean.lower()
     if any(blk in low for blk in ("pro", "ultra", "embedding", "image", "tts", "aqa", "gemma")):
         return [clean]
-    if "flash" not in low and "lite" not in low:
+    if "flash" not in low and "lite" not in low and "hydrogen" not in low:
         return [clean]
     out = [clean]
     seen = {low}
@@ -608,9 +608,9 @@ class KeyPool:
         m = (model_name or "").lower().strip()
         if not m:
             return False
-        if "flash" in m or "lite" in m or "embedding" in m or "aqa" in m or "gemma" in m:
+        if "flash" in m or "lite" in m or "hydrogen" in m or "embedding" in m or "aqa" in m or "gemma" in m:
             return False
-        # 除 Flash / Lite 以外的所有模型（包括 pro、ultra、thinking 以及 gemini-4-carbon / argon 等新代号模型）一律优先走 💎 赠金/Pro池
+        # 除 Flash / Lite / Hydrogen 以外的所有模型（包括 pro、ultra、thinking 以及 gemini-4-carbon / argon / neon 等高级模型）一律优先走 💎 赠金/Pro池
         return True
 
     def get_candidates_for_model(self, model_name: str = "") -> List[Dict[str, Any]]:
@@ -1457,7 +1457,7 @@ def record_usage_and_cost(
         # Vertex 赠金通道按 Google 官方单价计算 (美元 / 百万 Tokens)
         if "lite" in m_low:
             in_rate, out_rate = 0.075, 0.30
-        elif "flash" in m_low:
+        elif "flash" in m_low or "hydrogen" in m_low:
             in_rate = 0.15
             out_rate = 0.60
         else:
@@ -2433,7 +2433,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
       <label style="display:flex;align-items:flex-start;gap:8px;font-size:14px;cursor:pointer;margin-top:8px;">
         <input type="checkbox" id="flashFallbackToggle" onchange="toggleFlashFallback()" style="width:auto;margin:3px 0 0 0;">
-        <span>⚡ 开启 Flash 高峰自动接力（当 3.8/3.7/3.6 等某型号全池 503/429 时，自动顺延同系可用 Flash，不影响 Pro 模型）</span>
+        <span>⚡ 开启 Flash 高峰自动接力（当 4-hydrogen / 3.8 / 3.7 / 3.6 等轻量主力全池 503/429 时，自动顺延同系可用模型，不影响 Pro / Argon / Carbon / Neon）</span>
       </label>
     </div>
 
