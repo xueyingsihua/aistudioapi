@@ -14,11 +14,7 @@
    - **Vertex 赠金通道**：绕过 AI Studio 预充值限制，直接消耗 Google Cloud 里的 **$300 试用赠金**，满血畅玩 `gemini-3.1-pro-preview`、`gemini-2.5-pro`、`gemini-3.8-flash` 等全系列模型！
    - **普通 AI Studio 通道**：支持纯免费层级小号（或有赠金但不想扣赠金时），一键切回普通通道白嫖免费 Flash 额度。
 3. **💎 赠金/Pro 池 & ⚡ 免费/Flash 池 智能分池调度**
-<<<<<<< HEAD
    - 请求 **Pro / 高级代号模型** 时：精准调度【💎 赠金/Pro池】，绝不拿免费号去撞墙浪费时间。
-=======
-   - 请求 **Pro 模型** 时：精准调度【💎 赠金/Pro池】，绝不拿免费号去撞 429 浪费时间。
->>>>>>> ba46fbce26a2e67750ba358dbb63f09c980c1be2
    - 请求 **Flash 模型** 时：**优先白嫖【⚡ 免费/Flash池】**，免费号全忙或限流时自动无缝由【💎 赠金/Pro池】兜底！
 4. **🛡️ 酒馆专属防截断 & 破限优化**
    - **强制解除敏感审查**：全自动为所有请求注入 5 项 `BLOCK_NONE` 安全策略。
@@ -40,7 +36,10 @@
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/xueyingsihua/aistudioapi)
 
-> 💡 **强烈建议**：部署时或部署完成后，在 Render 的 **Environment Variables（环境变量）** 中将 `ADMIN_PASSWORD` 修改为你自己的专属管理密码（默认初始密码为 `123456`）。
+> 💡 **强烈建议**：
+> - 部署时或部署完成后，在 Render 的 **Environment Variables（环境变量）** 中将 `ADMIN_PASSWORD` 修改为你自己的专属管理密码（默认初始密码为 `123456`）。
+> - 本仓库的 `render.yaml` 已设置 **`autoDeployTrigger: "off"`**（关闭上游推送自动重部署），**绝不会**在你未确认的情况下自动重启或清掉保活设置！当本仓库发布新版本时，你的管理面板顶部会自动弹出提示与更新日志，你可以自主决定是否去 Render 点 **`Manual Deploy` -> `Deploy latest commit`** 更新。
+> - 建议同时在 Render 的环境变量中保存 `PRO_API_KEYS` / `FREE_API_KEYS` 以及 `KEEP_ALIVE_URL`（填你的反代网址或直接填 **`auto`**），以后手动更新或容器重启时**账号与保活设置永久不丢失**！
 
 ### 方法二：Fork 仓库后手动在 Render 创建
 1. **Fork 本仓库** 到你自己的 GitHub 账号下。

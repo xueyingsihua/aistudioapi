@@ -1,5 +1,6 @@
 import os
 import re
+import ast
 import json
 import time
 import uuid
@@ -13,6 +14,16 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
+APP_VERSION = "2026.11.28"
+APP_CHANGELOG: List[str] = [
+    "关闭一键部署 / 克隆实例的自动更新，改为面板内自主查看更新提示",
+    "支持导出 KEEP_ALIVE_URL 环境变量（支持填 auto 自动识别），手动更新不再丢保活",
+    "修复流式 429 报错被吞、Vertex 404 机房自动跳过及 global 短退避重试",
+]
+UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
+UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
+_update_check_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+
 GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com"
 VERTEX_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google"
 
@@ -332,11 +343,86 @@ async def resolve_gcli_token(raw_key: str, client: httpx.AsyncClient) -> Tuple[s
     return access_token, project_id
 
 
+def _resolve_keep_alive_env(raw_val: str) -> str:
+    val = (raw_val or "").strip()
+    if val.lower() in ("auto", "1", "true", "on"):
+        return os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    return val
+
+
+def parse_remote_version_info(source_text: str) -> Tuple[str, List[str]]:
+    head = (source_text or "")[:6000]
+    ver = ""
+    changelog: List[str] = []
+    m_ver = re.search(r'^APP_VERSION\s*=\s*(["\'])(.+?)\1', head, re.MULTILINE)
+    if m_ver:
+        ver = m_ver.group(2).strip()
+    m_log = re.search(r'^APP_CHANGELOG(?:\s*:\s*[^=]+)?\s*=\s*(\[[\s\S]*?\])', head, re.MULTILINE)
+    if m_log:
+        try:
+            parsed = ast.literal_eval(m_log.group(1))
+            if isinstance(parsed, list):
+                changelog = [str(item) for item in parsed if str(item).strip()]
+        except Exception:
+            pass
+    return ver, changelog
+
+
+async def check_github_update(force: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    cached_data = _update_check_cache.get("data")
+    cached_ts = float(_update_check_cache.get("ts") or 0.0)
+    if not force and cached_data is not None and (now - cached_ts < 600.0):
+        return cached_data
+
+    repo = UPDATE_CHECK_REPO or "xueyingsihua/aistudioapi"
+    branch = UPDATE_CHECK_BRANCH or "main"
+    repo_url = f"https://github.com/{repo}"
+    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/main.py?t={int(now)}"
+    try:
+        client = get_http_client()
+        resp = await client.get(
+            raw_url,
+            headers={"Cache-Control": "no-cache"},
+            timeout=httpx.Timeout(connect=6.0, read=10.0, write=6.0, pool=6.0),
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"GitHub 返回 HTTP {resp.status_code}")
+        latest_ver, latest_changelog = parse_remote_version_info(resp.text)
+        has_update = bool(latest_ver and latest_ver != APP_VERSION)
+        result = {
+            "ok": True,
+            "current_version": APP_VERSION,
+            "current_changelog": APP_CHANGELOG,
+            "latest_version": latest_ver or APP_VERSION,
+            "latest_changelog": latest_changelog,
+            "has_update": has_update,
+            "repo_url": repo_url,
+            "checked_at": time.strftime("%H:%M:%S"),
+            "error": "",
+        }
+        _update_check_cache["ts"] = now
+        _update_check_cache["data"] = result
+        return result
+    except Exception as e:
+        return {
+            "ok": False,
+            "current_version": APP_VERSION,
+            "current_changelog": APP_CHANGELOG,
+            "latest_version": APP_VERSION,
+            "latest_changelog": [],
+            "has_update": False,
+            "repo_url": repo_url,
+            "checked_at": time.strftime("%H:%M:%S"),
+            "error": str(e)[:120],
+        }
+
+
 class KeyPool:
     def __init__(self):
         self.admin_password = os.getenv("ADMIN_PASSWORD", "123456")
         self.access_token = os.getenv("PROXY_API_KEY", "")
-        self.keep_alive_url = os.getenv("KEEP_ALIVE_URL", "").strip()
+        self.keep_alive_url = _resolve_keep_alive_env(os.getenv("KEEP_ALIVE_URL", ""))
         self.keep_alive_interval = int(os.getenv("KEEP_ALIVE_INTERVAL", "300"))
         self.flash_auto_fallback = os.getenv("FLASH_AUTO_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "off")
         self.keys: List[Dict[str, Any]] = []
@@ -359,7 +445,7 @@ class KeyPool:
                         if "note" not in item:
                             item["note"] = ""
                     if data.get("keep_alive_url"):
-                        self.keep_alive_url = data.get("keep_alive_url")
+                        self.keep_alive_url = _resolve_keep_alive_env(data.get("keep_alive_url"))
                     if data.get("admin_password"):
                         self.admin_password = data.get("admin_password")
                     if "flash_auto_fallback" in data:
@@ -647,6 +733,7 @@ async def health():
     active = [k for k in pool.keys if k.get("enabled", True)]
     return {
         "status": "ok",
+        "version": APP_VERSION,
         "active_keys": len(active),
         "pro_keys": len([k for k in active if k.get("tier") == "pro"]),
         "free_keys": len([k for k in active if k.get("tier") == "free"]),
@@ -741,8 +828,14 @@ async def admin_status():
         "last_ping_status": pool.last_ping_status,
         "flash_auto_fallback": pool.flash_auto_fallback,
         "cooling_regions": region_health.get_active_cooldowns(),
-        "total_vertex_regions": len(VERTEX_REGIONS)
+        "total_vertex_regions": len(VERTEX_REGIONS),
+        "app_version": APP_VERSION,
     }
+
+
+@app.get("/api/admin/check-update", dependencies=[Depends(verify_admin)])
+async def admin_check_update(force: bool = False):
+    return await check_github_update(force=force)
 
 
 @app.post("/api/admin/flash-fallback", dependencies=[Depends(verify_admin)])
@@ -839,7 +932,7 @@ async def admin_delete_key(data: Dict[str, Any]):
 
 @app.post("/api/admin/keepalive", dependencies=[Depends(verify_admin)])
 async def admin_set_keepalive(data: Dict[str, str]):
-    pool.keep_alive_url = data.get("url", "").strip()
+    pool.keep_alive_url = _resolve_keep_alive_env(data.get("url", ""))
     pool.save()
     return {"ok": True}
 
@@ -2212,10 +2305,30 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <div id="mainView" style="display:none;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px;">
-      <h2>🍷 酒馆 (SillyTavern) Gemini 智能分池反代中心</h2>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;">🍷 酒馆 (SillyTavern) Gemini 智能分池反代中心</h2>
+        <span id="appVersionBadge" class="badge free" style="cursor:default;">v-</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="secondary" onclick="checkForUpdates(true)">🔍 检查更新</button>
         <button class="gold" onclick="changePassword()">🔑 修改密码</button>
         <button class="secondary" onclick="logout()">退出登录</button>
+      </div>
+    </div>
+
+    <div id="updateBanner" class="card" style="display:none;border:1px solid #f59e0b;background:#1c1917;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h3 id="updateTitle" style="margin:0;color:#fbbf24;">🆕 发现新版本！</h3>
+        <button class="secondary" style="padding:5px 10px;font-size:12px;" onclick="dismissUpdateBanner()">暂不更新（本次忽略）</button>
+      </div>
+      <p style="margin:8px 0 4px;font-size:13px;color:#cbd5e1;"><b>本次更新内容：</b></p>
+      <ul id="updateChangesList" style="margin:4px 0 10px 18px;padding:0;font-size:13px;color:#e2e8f0;line-height:1.6;"></ul>
+      <div style="font-size:12px;color:#94a3b8;line-height:1.6;margin-bottom:10px;">
+        💡 当前已关闭自动更新，不会未经允许重启你的服务。<br>
+        • 如需更新：先确认已把 <code>PRO_API_KEYS</code> / <code>FREE_API_KEYS</code> / <code>KEEP_ALIVE_URL</code>（可填 <code>auto</code>）保存到 Render 环境变量，若你是 Fork 的仓库先点 GitHub <code>Sync fork</code>，再去 Render 后台点 <b>Manual Deploy -&gt; Deploy latest commit</b> 即可。
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a id="updateRepoLink" href="https://github.com/xueyingsihua/aistudioapi" target="_blank" rel="noopener" style="display:inline-block;background:#d97706;color:#fff;padding:7px 14px;border-radius:8px;text-decoration:none;font-weight:600;font-size:13px;">🔗 前往 GitHub 查看更新</a>
       </div>
     </div>
 
@@ -2284,16 +2397,21 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
       </div>
       <div id="exportBox" style="display:none;margin-top:12px;background:#090d16;padding:14px;border-radius:8px;border:1px solid #f59e0b;">
-        <div style="font-size:13px;color:#fbbf24;margin-bottom:8px;">💡 把下面两行分别复制粘贴到 Render 后台的 <b>Environment Variables</b> 中，即使 Render 容器重启或重新部署也永久不会丢号：</div>
+        <div style="font-size:13px;color:#fbbf24;margin-bottom:8px;">💡 把下面这几项分别复制粘贴到 Render 后台的 <b>Environment Variables</b> 中，即使手动更新代码、容器重启或重新部署，Key 和保活配置也永久不会丢失：</div>
         <div style="font-size:12px;color:var(--muted);">环境变量名 <code>PRO_API_KEYS</code> 的值（点右侧按钮复制）：</div>
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
           <input type="text" id="exportProVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
           <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportProVal')">复制 PRO_API_KEYS</button>
         </div>
         <div style="font-size:12px;color:var(--muted);">环境变量名 <code>FREE_API_KEYS</code> 的值（点右侧按钮复制）：</div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
           <input type="text" id="exportFreeVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
           <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportFreeVal')">复制 FREE_API_KEYS</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);">环境变量名 <code>KEEP_ALIVE_URL</code> 的值（防更新/重启丢保活，填当前网址或 <code>auto</code>）：</div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="exportKeepAliveVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
+          <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportKeepAliveVal')">复制 KEEP_ALIVE_URL</button>
         </div>
       </div>
       <div class="table-wrap">
@@ -2321,7 +2439,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     <div class="card">
       <h3>💓 Render 自动保活设置（可选，点保存后生效）</h3>
-      <p style="color:var(--muted);font-size:14px;">需要 24 小时保活防休眠时，点击<b>「🎯 一键提取当前网址」</b>再点<b>「保存并开启」</b>即可；如果不需要保活（节省每月免费时长），清空输入框点保存即可关闭：</p>
+      <p style="color:var(--muted);font-size:14px;">需要 24 小时保活防休眠时，点击<b>「🎯 一键提取当前网址」</b>再点<b>「保存设置」</b>即可；如果不需要保活（节省每月免费时长），清空输入框点保存即可关闭。<br><span style="font-size:12px;color:#38bdf8;">💡 提示：在 Render 环境变量 <code>KEEP_ALIVE_URL</code> 填入你的网址或 <code>auto</code>，以后手动更新或容器重启也不会丢保活设置！</span></p>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <input type="text" id="keepAliveInput" placeholder="留空则不开启自动保活" style="margin:0;flex:1;min-width:220px;">
         <button class="secondary" onclick="fillCurrentUrl()" style="white-space:nowrap;">🎯 一键提取当前网址</button>
@@ -2428,6 +2546,61 @@ async function checkAndLoad() {
   document.getElementById("mainView").style.display = "block";
   const data = await r.json();
   renderData(data);
+  checkForUpdates(false);
+}
+
+let latestUpdateVersion = "";
+async function checkForUpdates(manual = false) {
+  try {
+    const r = await fetch("/api/admin/check-update" + (manual ? "?force=true" : ""), {
+      headers: {"x-admin-password": pwd}
+    });
+    if (!r.ok) {
+      if (manual) alert("❌ 检查更新失败（HTTP " + r.status + "）");
+      return;
+    }
+    const info = await r.json();
+    const banner = document.getElementById("updateBanner");
+    if (!info.ok) {
+      if (manual) alert("⚠️ 暂时连不上 GitHub 检查更新：" + (info.error || "网络异常"));
+      return;
+    }
+    if (info.has_update) {
+      latestUpdateVersion = info.latest_version || "";
+      const dismissed = localStorage.getItem("dismissed_update_ver") || "";
+      if (!manual && dismissed === latestUpdateVersion) {
+        return;
+      }
+      document.getElementById("updateTitle").innerText =
+        `🆕 发现新版本 v${info.latest_version}（当前运行 v${info.current_version}），是否更新由你自己决定`;
+      const listEl = document.getElementById("updateChangesList");
+      listEl.innerHTML = "";
+      const logs = Array.isArray(info.latest_changelog) && info.latest_changelog.length > 0
+        ? info.latest_changelog
+        : ["本次版本有功能优化或问题修复，可前往 GitHub 查看详情。"];
+      logs.forEach(item => {
+        const li = document.createElement("li");
+        li.textContent = String(item);
+        listEl.appendChild(li);
+      });
+      const repoBtn = document.getElementById("updateRepoLink");
+      if (repoBtn) repoBtn.href = info.repo_url || "https://github.com/xueyingsihua/aistudioapi";
+      if (banner) banner.style.display = "block";
+    } else {
+      if (banner) banner.style.display = "none";
+      if (manual) alert(`✅ 当前已是最新版本（v${info.current_version}），无需更新！`);
+    }
+  } catch (e) {
+    if (manual) alert("⚠️ 检查更新异常：" + e);
+  }
+}
+
+function dismissUpdateBanner() {
+  if (latestUpdateVersion) {
+    localStorage.setItem("dismissed_update_ver", latestUpdateVersion);
+  }
+  const banner = document.getElementById("updateBanner");
+  if (banner) banner.style.display = "none";
 }
 
 async function loadStatus() {
@@ -2436,6 +2609,8 @@ async function loadStatus() {
 }
 
 function renderData(data) {
+  const verEl = document.getElementById("appVersionBadge");
+  if (verEl && data.app_version) verEl.innerText = "v" + data.app_version;
   const activePro = data.keys.filter(k => k.enabled && k.tier === "pro").length;
   const activeFree = data.keys.filter(k => k.enabled && k.tier === "free").length;
   document.getElementById("statPro").innerText = activePro + " 个启用";
@@ -2452,6 +2627,8 @@ function renderData(data) {
   document.getElementById("keepAliveInput").value = data.keep_alive_url || "";
   document.getElementById("exportProVal").value = data.pro_env_export || "";
   document.getElementById("exportFreeVal").value = data.free_env_export || "";
+  const exportKaEl = document.getElementById("exportKeepAliveVal");
+  if (exportKaEl) exportKaEl.value = data.keep_alive_url || "auto";
   const flashEl = document.getElementById("flashFallbackToggle");
   if (flashEl) flashEl.checked = data.flash_auto_fallback !== false;
   const regionEl = document.getElementById("regionHealthText");
