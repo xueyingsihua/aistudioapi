@@ -14,8 +14,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.11.28.1"
+APP_VERSION = "2026.11.30"
 APP_CHANGELOG: List[str] = [
+    "新增「一键复制完整 .env 备份块」功能：搭配 Render 的 Add from .env，一行命令连变量名带引号一次性建好 PRO_API_KEYS / FREE_API_KEYS / KEEP_ALIVE_URL",
     "gemini-4-hydrogen 已开放免费层级：优先走免费/通用池（节省赠金），成本估算按 Flash 档位计费",
     "Flash 高峰自动接力链新增 gemini-4-hydrogen，可与 3.8/3.7/3.6/3.5 Flash 互相接力兜底（不影响 Pro/Argon/Carbon/Neon）",
 ]
@@ -472,7 +473,18 @@ class KeyPool:
     def _load_env_keys(self, raw_env: str, default_tier: str):
         if not raw_env:
             return
-        for raw in raw_env.replace("\r", "\n").replace(",", "\n").split("\n"):
+        cleaned = raw_env.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            if cleaned[0] == '"':
+                try:
+                    parsed = json.loads(cleaned)
+                    if isinstance(parsed, str):
+                        cleaned = parsed
+                except Exception:
+                    cleaned = cleaned[1:-1]
+            else:
+                cleaned = cleaned[1:-1]
+        for raw in cleaned.replace("\r", "\n").replace(",", "\n").split("\n"):
             line = raw.strip()
             if not line:
                 continue
@@ -751,6 +763,10 @@ async def admin_login(data: Dict[str, str]):
     raise HTTPException(status_code=401, detail="密码错误")
 
 
+def format_dotenv_line(name: str, val: str) -> str:
+    return f"{name}={json.dumps(val or '', ensure_ascii=False)}"
+
+
 @app.get("/api/admin/status", dependencies=[Depends(verify_admin)])
 async def admin_status():
     masked_keys = []
@@ -816,10 +832,18 @@ async def admin_status():
             "last_cost_usd": last_cost_usd,
             "last_tokens": item.get("last_tokens", "")
         })
+    pro_export_str = ",".join(pro_env_list)
+    free_export_str = ",".join(free_env_list)
+    env_bundle_export = "\n".join([
+        format_dotenv_line("PRO_API_KEYS", pro_export_str),
+        format_dotenv_line("FREE_API_KEYS", free_export_str),
+        format_dotenv_line("KEEP_ALIVE_URL", pool.keep_alive_url),
+    ])
     return {
         "keys": masked_keys,
-        "pro_env_export": ",".join(pro_env_list),
-        "free_env_export": ",".join(free_env_list),
+        "pro_env_export": pro_export_str,
+        "free_env_export": free_export_str,
+        "env_bundle_export": env_bundle_export,
         "total_requests": pool.total_requests,
         "total_spent_usd": round(total_spent_usd, 4),
         "total_remain_usd": round(total_remain_usd, 2) if has_any_balance else None,
@@ -2397,22 +2421,33 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
       </div>
       <div id="exportBox" style="display:none;margin-top:12px;background:#090d16;padding:14px;border-radius:8px;border:1px solid #f59e0b;">
-        <div style="font-size:13px;color:#fbbf24;margin-bottom:8px;">💡 把下面这几项分别复制粘贴到 Render 后台的 <b>Environment Variables</b> 中，即使手动更新代码、容器重启或重新部署，Key 和保活配置也永久不会丢失：</div>
-        <div style="font-size:12px;color:var(--muted);">环境变量名 <code>PRO_API_KEYS</code> 的值（点右侧按钮复制）：</div>
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
-          <input type="text" id="exportProVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
-          <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportProVal')">复制 PRO_API_KEYS</button>
+        <div style="font-size:13px;color:#fbbf24;margin-bottom:6px;">📦 <b>懒人一键导入（推荐，连变量名都不用手打！）：</b></div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.6;">
+          复制下方整段内容 -> 去 Render 的 <b>Environment</b> 页面点 <b><code>Add from .env</code></b> 粘贴并点确认，即可一次性自动建好全部变量！<br>
+          <span style="color:#94a3b8;">（值已自动加双引号保护 <code>#</code> 备注不被截断；如需永久开启保活，可先在下方保存保活后再复制，或把 <code>KEEP_ALIVE_URL</code> 引号内改为 <code>auto</code>）</span>
         </div>
-        <div style="font-size:12px;color:var(--muted);">环境变量名 <code>FREE_API_KEYS</code> 的值（点右侧按钮复制）：</div>
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
-          <input type="text" id="exportFreeVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
-          <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportFreeVal')">复制 FREE_API_KEYS</button>
+        <textarea id="exportDotEnvVal" rows="4" readonly style="margin:8px 0;font-family:monospace;font-size:12px;line-height:1.5;"></textarea>
+        <div style="margin-bottom:12px;">
+          <button class="gold" style="padding:7px 14px;" onclick="copyText('exportDotEnvVal', '已复制完整 .env 备份块！去 Render 的 Environment 页面点「Add from .env」粘贴并点 Add Variables 即可一次性建好全部变量！')">📦 一键复制完整 .env 备份块 (给 Render Add from .env 用)</button>
         </div>
-        <div style="font-size:12px;color:var(--muted);">环境变量名 <code>KEEP_ALIVE_URL</code> 的值（防更新/重启丢保活，填当前网址或 <code>auto</code>）：</div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <input type="text" id="exportKeepAliveVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
-          <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportKeepAliveVal')">复制 KEEP_ALIVE_URL</button>
-        </div>
+        <details style="border-top:1px solid #1e293b;padding-top:10px;">
+          <summary style="font-size:12px;color:#94a3b8;cursor:pointer;margin-bottom:8px;">🔽 或者单条分别复制（老方法）</summary>
+          <div style="font-size:12px;color:var(--muted);">环境变量名 <code>PRO_API_KEYS</code> 的值（点右侧按钮复制）：</div>
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+            <input type="text" id="exportProVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
+            <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportProVal')">复制 PRO_API_KEYS</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);">环境变量名 <code>FREE_API_KEYS</code> 的值（点右侧按钮复制）：</div>
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+            <input type="text" id="exportFreeVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
+            <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportFreeVal')">复制 FREE_API_KEYS</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);">环境变量名 <code>KEEP_ALIVE_URL</code> 的值（防更新/重启丢保活，填当前网址或 <code>auto</code>）：</div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="text" id="exportKeepAliveVal" readonly style="margin:0;font-family:monospace;font-size:12px;">
+            <button class="secondary" style="white-space:nowrap;padding:7px 12px;" onclick="copyText('exportKeepAliveVal')">复制 KEEP_ALIVE_URL</button>
+          </div>
+        </details>
       </div>
       <div class="table-wrap">
         <table>
@@ -2629,6 +2664,8 @@ function renderData(data) {
   document.getElementById("exportFreeVal").value = data.free_env_export || "";
   const exportKaEl = document.getElementById("exportKeepAliveVal");
   if (exportKaEl) exportKaEl.value = data.keep_alive_url || "auto";
+  const exportDotEl = document.getElementById("exportDotEnvVal");
+  if (exportDotEl) exportDotEl.value = data.env_bundle_export || "";
   const flashEl = document.getElementById("flashFallbackToggle");
   if (flashEl) flashEl.checked = data.flash_auto_fallback !== false;
   const regionEl = document.getElementById("regionHealthText");
@@ -2702,11 +2739,11 @@ function showExportModal() {
   box.style.display = box.style.display === "none" ? "block" : "none";
 }
 
-function copyText(inputId) {
+function copyText(inputId, customMsg) {
   const el = document.getElementById(inputId);
   el.select();
   navigator.clipboard.writeText(el.value);
-  alert("已复制到剪贴板！去 Render 的 Environment Variables 粘贴即可。");
+  alert(customMsg || "已复制到剪贴板！去 Render 的 Environment Variables 粘贴即可。");
 }
 
 async function addKeys() {
