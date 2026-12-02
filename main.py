@@ -14,11 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.11.30"
+APP_VERSION = "2026.12.02"
 APP_CHANGELOG: List[str] = [
-    "新增「一键复制完整 .env 备份块」功能：搭配 Render 的 Add from .env，一行命令连变量名带引号一次性建好 PRO_API_KEYS / FREE_API_KEYS / KEEP_ALIVE_URL",
-    "gemini-4-hydrogen 已开放免费层级：优先走免费/通用池（节省赠金），成本估算按 Flash 档位计费",
-    "Flash 高峰自动接力链新增 gemini-4-hydrogen，可与 3.8/3.7/3.6/3.5 Flash 互相接力兜底（不影响 Pro/Argon/Carbon/Neon）",
+    "新增「🛡️ 防误扣赠金保护」（默认开启）：gemini-4-hydrogen 及 Flash/Lite 等免费模型严格排除【💎 赠金/Pro池】，避免小号限流时误扣赠金",
+    "严格通道隔离：设为「🌱 普通AIStudio通道」的账号不再在报错时暗中回退到 Vertex 赠金通道扣费",
+    "保留「📦 一键复制完整 .env 备份块」功能：支持 Render Add from .env 一键导入全部环境变量",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -426,6 +426,7 @@ class KeyPool:
         self.keep_alive_url = _resolve_keep_alive_env(os.getenv("KEEP_ALIVE_URL", ""))
         self.keep_alive_interval = int(os.getenv("KEEP_ALIVE_INTERVAL", "300"))
         self.flash_auto_fallback = os.getenv("FLASH_AUTO_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.free_exclude_pro = os.getenv("FREE_EXCLUDE_PRO", "1").strip().lower() not in ("0", "false", "no", "off")
         self.keys: List[Dict[str, Any]] = []
         self.pro_index = 0
         self.free_index = 0
@@ -451,6 +452,8 @@ class KeyPool:
                         self.admin_password = data.get("admin_password")
                     if "flash_auto_fallback" in data:
                         self.flash_auto_fallback = bool(data["flash_auto_fallback"])
+                    if "free_exclude_pro" in data:
+                        self.free_exclude_pro = bool(data["free_exclude_pro"])
             except Exception:
                 pass
 
@@ -547,7 +550,8 @@ class KeyPool:
                     "keys": self.keys,
                     "keep_alive_url": self.keep_alive_url,
                     "admin_password": self.admin_password,
-                    "flash_auto_fallback": self.flash_auto_fallback
+                    "flash_auto_fallback": self.flash_auto_fallback,
+                    "free_exclude_pro": self.free_exclude_pro
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -652,11 +656,23 @@ class KeyPool:
                 self.free_index = (self.free_index + 1) % len(free_keys)
                 ordered_free = free_keys[start_f:] + free_keys[:start_f]
             if pro_keys:
+                if self.free_exclude_pro and (model_name or "").strip():
+                    return ordered_free
                 start_p = self.pro_index % len(pro_keys)
                 if not free_keys:
                     self.pro_index = (self.pro_index + 1) % len(pro_keys)
                 ordered_pro = pro_keys[start_p:] + pro_keys[:start_p]
             return ordered_free + ordered_pro
+
+    def no_candidate_detail(self, model_name: str = "") -> str:
+        clean = (model_name or "").strip()
+        if self.free_exclude_pro and clean and not self.is_pro_model(clean):
+            if any(k.get("enabled", True) for k in self.keys):
+                return (
+                    f"🛡️ 防误扣赠金保护已开启：{clean} 属于免费层级模型，已排除【💎 赠金/Pro池】赠金号！"
+                    "请启用【⚡ 免费/Flash池】小号，或在管理面板关闭防误扣保护。"
+                )
+        return "反代池中没有可用的 API Key，请先登录网页管理面板添加 Key！"
 
 
 pool = KeyPool()
@@ -750,6 +766,7 @@ async def health():
         "pro_keys": len([k for k in active if k.get("tier") == "pro"]),
         "free_keys": len([k for k in active if k.get("tier") == "free"]),
         "flash_auto_fallback": pool.flash_auto_fallback,
+        "free_exclude_pro": pool.free_exclude_pro,
         "cooling_regions": len(region_health.get_active_cooldowns()),
         "time": time.strftime("%Y-%m-%d %H:%M:%S")
     }
@@ -851,6 +868,7 @@ async def admin_status():
         "last_ping_time": pool.last_ping_time,
         "last_ping_status": pool.last_ping_status,
         "flash_auto_fallback": pool.flash_auto_fallback,
+        "free_exclude_pro": pool.free_exclude_pro,
         "cooling_regions": region_health.get_active_cooldowns(),
         "total_vertex_regions": len(VERTEX_REGIONS),
         "app_version": APP_VERSION,
@@ -867,6 +885,13 @@ async def admin_set_flash_fallback(data: Dict[str, Any]):
     pool.flash_auto_fallback = bool(data.get("enabled", True))
     pool.save()
     return {"ok": True, "enabled": pool.flash_auto_fallback}
+
+
+@app.post("/api/admin/free-exclude-pro", dependencies=[Depends(verify_admin)])
+async def admin_set_free_exclude_pro(data: Dict[str, Any]):
+    pool.free_exclude_pro = bool(data.get("enabled", True))
+    pool.save()
+    return {"ok": True, "enabled": pool.free_exclude_pro}
 
 
 @app.post("/api/admin/regions/reset", dependencies=[Depends(verify_admin)])
@@ -1423,7 +1448,7 @@ async def openai_chat_completions(request: Request):
 
     candidates = pool.get_candidates_for_model(model_name)
     if not candidates:
-        raise HTTPException(status_code=503, detail="反代池中没有可用的 API Key，请先登录网页管理面板添加 Key！")
+        raise HTTPException(status_code=503, detail=pool.no_candidate_detail(model_name))
 
     pool.total_requests += 1
     candidates = candidates[:min(len(candidates), 6)]
@@ -1588,7 +1613,8 @@ async def build_targets_for_key(
         ai_url = f"{GOOGLE_BASE_URL}/{version_prefix}/models/{model_name}:{action}"
         if query_str:
             ai_url += f"?{query_str}"
-        return [(ai_url, ai_headers)] + vx_targets
+        # 严格通道隔离：设为 🌱 普通AIStudio通道 时不回退到 Vertex 赠金通道，防止误扣赠金
+        return [(ai_url, ai_headers)]
 
     headers = {"Content-Type": "application/json"}
     ai_url = f"{GOOGLE_BASE_URL}/{version_prefix}/{raw_path}?key={k}"
@@ -1601,7 +1627,8 @@ async def build_targets_for_key(
             vx_url += f"&{query_str}"
         if prefer_vertex:
             return [(vx_url, headers), (ai_url, headers)]
-        return [(ai_url, headers), (vx_url, headers)]
+        # 严格通道隔离：普通 AI Studio 通道不回退到 Vertex
+        return [(ai_url, headers)]
     return [(ai_url, headers)]
 
 
@@ -1635,6 +1662,10 @@ async def _dispatch_upstream(
         if stop_early:
             break
         active_candidates = candidates if m_idx == 0 else candidates[:min(len(candidates), 2)]
+        if pool.free_exclude_pro and cur_model and not pool.is_pro_model(cur_model):
+            active_candidates = [c for c in active_candidates if c.get("tier", "pro") != "pro"]
+            if not active_candidates:
+                continue
         max_vx = None if m_idx == 0 else 4
         cur_raw_path = (
             f"models/{cur_model}:{action}"
@@ -1903,7 +1934,7 @@ async def google_native_proxy(path: str, request: Request):
 
     candidates = pool.get_candidates_for_model(model_name)
     if not candidates:
-        raise HTTPException(status_code=503, detail="反代池中没有可用的 API Key，请先登录网页管理面板添加 Key！")
+        raise HTTPException(status_code=503, detail=pool.no_candidate_detail(model_name))
 
     pool.total_requests += 1
     raw_body = await request.body()
@@ -2470,6 +2501,10 @@ INDEX_HTML = """<!DOCTYPE html>
         <input type="checkbox" id="flashFallbackToggle" onchange="toggleFlashFallback()" style="width:auto;margin:3px 0 0 0;">
         <span>⚡ 开启 Flash 高峰自动接力（当 4-hydrogen / 3.8 / 3.7 / 3.6 等轻量主力全池 503/429 时，自动顺延同系可用模型，不影响 Pro / Argon / Carbon / Neon）</span>
       </label>
+      <label style="display:flex;align-items:flex-start;gap:8px;font-size:14px;cursor:pointer;margin-top:8px;">
+        <input type="checkbox" id="freeExcludeProToggle" onchange="toggleFreeExcludePro()" style="width:auto;margin:3px 0 0 0;">
+        <span>🛡️ 防误扣赠金保护：免费模型（4-hydrogen / Flash / Lite）严禁回退消耗【💎 赠金/Pro池】，仅使用免费小号（强烈推荐开启）</span>
+      </label>
     </div>
 
     <div class="card">
@@ -2668,6 +2703,8 @@ function renderData(data) {
   if (exportDotEl) exportDotEl.value = data.env_bundle_export || "";
   const flashEl = document.getElementById("flashFallbackToggle");
   if (flashEl) flashEl.checked = data.flash_auto_fallback !== false;
+  const freeExclEl = document.getElementById("freeExcludeProToggle");
+  if (freeExclEl) freeExclEl.checked = data.free_exclude_pro !== false;
   const regionEl = document.getElementById("regionHealthText");
   if (regionEl) {
     const cooling = Array.isArray(data.cooling_regions) ? data.cooling_regions : [];
@@ -2858,6 +2895,22 @@ async function toggleFlashFallback() {
   const el = document.getElementById("flashFallbackToggle");
   const enabled = !!(el && el.checked);
   const res = await fetch("/api/admin/flash-fallback", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "x-admin-password": pwd},
+    body: JSON.stringify({enabled})
+  });
+  if (!res.ok) {
+    if (el) el.checked = !enabled;
+    alert("❌ 设置保存失败（HTTP " + res.status + "）");
+    return;
+  }
+  loadStatus();
+}
+
+async function toggleFreeExcludePro() {
+  const el = document.getElementById("freeExcludeProToggle");
+  const enabled = !!(el && el.checked);
+  const res = await fetch("/api/admin/free-exclude-pro", {
     method: "POST",
     headers: {"Content-Type": "application/json", "x-admin-password": pwd},
     body: JSON.stringify({enabled})
