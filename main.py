@@ -14,11 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.12.02"
+APP_VERSION = "2026.12.05"
 APP_CHANGELOG: List[str] = [
-    "新增「🛡️ 防误扣赠金保护」（默认开启）：gemini-4-hydrogen 及 Flash/Lite 等免费模型严格排除【💎 赠金/Pro池】，避免小号限流时误扣赠金",
-    "严格通道隔离：设为「🌱 普通AIStudio通道」的账号不再在报错时暗中回退到 Vertex 赠金通道扣费",
-    "保留「📦 一键复制完整 .env 备份块」功能：支持 Render Add from .env 一键导入全部环境变量",
+    "新增「📁 JSON 凭证上传 / 拖拽识别」：支持直接点击上传或拖入多个 .json 文件（兼容 GCP 服务账号 service_account.json、ADC/OAuth 凭证及本面板 config_data.json 备份），导入后可自动测活与识别通道",
+    "新增服务账号（Service Account）原生 RS256 JWT 签发换 Token 支持，完整接入多区 Vertex 容灾、防误扣赠金保护与一键 .env 备份导出",
+    "批量粘贴框同步支持直接粘贴原始 JSON 文本，不再因逗号/换行被切碎",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -314,34 +314,340 @@ def get_http_client() -> httpx.AsyncClient:
     return _shared_http_client
 
 
+def _b64url_no_pad(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _decode_gcli_payload(raw_key: str) -> Optional[Dict[str, Any]]:
+    if not raw_key or not raw_key.startswith("GCLI:"):
+        return None
+    b64_part = raw_key[5:].strip().replace("+", "-").replace("/", "_")
+    if not b64_part:
+        return None
+    padding = "=" * ((4 - len(b64_part) % 4) % 4)
+    try:
+        obj = json.loads(base64.urlsafe_b64decode(b64_part + padding).decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def detect_gcli_cred_type(raw_key: str) -> str:
+    cred = _decode_gcli_payload(raw_key)
+    if not cred:
+        return ""
+    if cred.get("type") == "service_account" or (cred.get("private_key") and cred.get("client_email")):
+        return "service_account"
+    if cred.get("refresh_token"):
+        return "authorized_user"
+    return ""
+
+
+def _extract_sa_project_id(cred: Dict[str, Any]) -> str:
+    pid = str(
+        cred.get("project_id")
+        or cred.get("quota_project_id")
+        or cred.get("projectId")
+        or cred.get("project")
+        or ""
+    ).strip()
+    if pid:
+        return pid
+    client_email = str(cred.get("client_email") or "").strip()
+    m = re.search(r"@([^.]+)\.iam\.gserviceaccount\.com$", client_email, re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _load_sa_private_key(raw_pem: str) -> Tuple[Any, str]:
+    pem = str(raw_pem or "").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
+    if not pem:
+        raise RuntimeError("服务账号凭证缺少 private_key")
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+    except ImportError as e:
+        raise RuntimeError("缺少 cryptography 依赖，请先在 Render 重新部署以安装 requirements.txt") from e
+    try:
+        key_obj = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
+    except Exception as e:
+        raise RuntimeError(f"服务账号 private_key 格式无效: {e}") from e
+    if not isinstance(key_obj, rsa.RSAPrivateKey):
+        raise RuntimeError("服务账号 private_key 不是有效的 RSA 私钥")
+    return key_obj, pem
+
+
+def _sign_service_account_jwt(cred: Dict[str, Any]) -> Tuple[str, str]:
+    client_email = str(cred.get("client_email") or "").strip()
+    if not client_email:
+        raise RuntimeError("服务账号凭证缺少 client_email")
+    private_key, _ = _load_sa_private_key(str(cred.get("private_key") or ""))
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+
+    token_uri = str(cred.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    now_ts = int(time.time())
+    header: Dict[str, Any] = {"alg": "RS256", "typ": "JWT"}
+    if cred.get("private_key_id"):
+        header["kid"] = str(cred["private_key_id"]).strip()
+    claims = {
+        "iss": client_email,
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": token_uri,
+        "iat": now_ts,
+        "exp": now_ts + 3600,
+    }
+    hdr_b64 = _b64url_no_pad(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    pay_b64 = _b64url_no_pad(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
+    sig = private_key.sign(signing_input, asym_padding.PKCS1v15(), hashes.SHA256())
+    return f"{hdr_b64}.{pay_b64}.{_b64url_no_pad(sig)}", token_uri
+
+
 async def resolve_gcli_token(raw_key: str, client: httpx.AsyncClient) -> Tuple[str, str]:
-    """解析 GCLI:base64 凭证并自动刷新 OAuth Access Token，返回 (access_token, project_id)"""
+    """解析 GCLI:base64 凭证（支持 OAuth refresh_token 与 GCP Service Account JSON）并返回 (access_token, project_id)"""
     now = time.time()
     cached = _gcli_token_cache.get(raw_key)
     if cached and cached[1] > now + 60:
         return cached[0], cached[2]
 
-    b64_part = raw_key[5:].strip()
-    padding = "=" * ((4 - len(b64_part) % 4) % 4)
-    cred = json.loads(base64.urlsafe_b64decode(b64_part + padding).decode("utf-8"))
-    project_id = cred.get("project_id") or cred.get("quota_project_id") or ""
-    resp = await client.post(
-        "https://oauth2.googleapis.com/token",
-        data={
-            "client_id": cred["client_id"],
-            "client_secret": cred["client_secret"],
-            "refresh_token": cred["refresh_token"],
-            "grant_type": "refresh_token",
-        },
-        timeout=httpx.Timeout(connect=8.0, read=20.0, write=10.0, pool=8.0),
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f"OAuth刷新失败({resp.status_code}): {resp.text[:80]}")
+    cred = _decode_gcli_payload(raw_key)
+    if not cred:
+        raise RuntimeError("GCLI 凭证格式无效")
+
+    project_id = _extract_sa_project_id(cred)
+    is_sa = cred.get("type") == "service_account" or bool(cred.get("private_key") and cred.get("client_email"))
+
+    if is_sa:
+        jwt_assertion, token_uri = _sign_service_account_jwt(cred)
+        resp = await client.post(
+            token_uri,
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": jwt_assertion,
+            },
+            timeout=httpx.Timeout(connect=8.0, read=20.0, write=10.0, pool=8.0),
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"服务账号 Token 换取失败({resp.status_code}): {resp.text[:120]}")
+    else:
+        token_uri = str(cred.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+        client_id = cred.get("client_id")
+        client_secret = cred.get("client_secret")
+        refresh_token = cred.get("refresh_token")
+        if not (client_id and client_secret and refresh_token):
+            raise RuntimeError("OAuth 凭证缺少 client_id / client_secret / refresh_token")
+        resp = await client.post(
+            token_uri,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=httpx.Timeout(connect=8.0, read=20.0, write=10.0, pool=8.0),
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"OAuth刷新失败({resp.status_code}): {resp.text[:120]}")
+
     tok_data = resp.json()
     access_token = tok_data["access_token"]
     expires_in = int(tok_data.get("expires_in", 3500))
     _gcli_token_cache[raw_key] = (access_token, now + expires_in, project_id)
     return access_token, project_id
+
+
+def _sanitize_note(note: str) -> str:
+    return re.sub(
+        r"\s+",
+        " ",
+        (note or "").replace("#", " ").replace(",", " ").replace("\r", " ").replace("\n", " "),
+    ).strip()
+
+
+def encode_gcli_cred(cred_obj: Dict[str, Any]) -> str:
+    raw_bytes = json.dumps(cred_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return "GCLI:" + _b64url_no_pad(raw_bytes)
+
+
+def parse_json_credentials(
+    data: Any,
+    source_name: str = "",
+    default_tier: str = "pro",
+    default_channel: str = "",
+    note_prefix: str = "",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """统一识别 GCP Service Account / OAuth / 密钥数组 / 面板 config_data.json 备份"""
+    entries: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    src_label = (source_name or "JSON").strip()
+    file_stem = _sanitize_note(re.sub(r"\.json$", "", src_label, flags=re.IGNORECASE))
+    clean_prefix = _sanitize_note(note_prefix)
+
+    def _walk(obj: Any):
+        if isinstance(obj, str):
+            val = obj.strip()
+            if val:
+                ch = default_channel if default_channel in ("vertex", "aistudio") else (
+                    "vertex" if (val.startswith("GCLI:") or val.startswith("AQ.")) else "aistudio"
+                )
+                t = default_tier if default_tier in ("pro", "free") else ("free" if ch == "aistudio" else "pro")
+                entries.append({
+                    "key": val,
+                    "tier": t,
+                    "channel": ch,
+                    "note": clean_prefix or file_stem,
+                    "cred_type": detect_gcli_cred_type(val) if val.startswith("GCLI:") else "",
+                    "needs_project_lookup": False,
+                    "raw_cred": None,
+                    "balance_usd": None,
+                    "spent_usd": 0.0,
+                })
+            return
+
+        if isinstance(obj, list):
+            if not obj:
+                errors.append(f"{src_label}: JSON 数组为空")
+                return
+            for item in obj:
+                _walk(item)
+            return
+
+        if not isinstance(obj, dict):
+            errors.append(f"{src_label}: 不支持的 JSON 数据类型（需为对象或数组）")
+            return
+
+        # 1. Service Account JSON
+        if obj.get("type") == "service_account" or (obj.get("private_key") and obj.get("client_email")):
+            client_email = str(obj.get("client_email") or "").strip()
+            if not client_email:
+                errors.append(f"{src_label}: 服务账号 JSON 缺少 client_email")
+                return
+            try:
+                _, normalized_pem = _load_sa_private_key(str(obj.get("private_key") or ""))
+            except RuntimeError as e:
+                errors.append(f"{src_label}: {e}")
+                return
+            project_id = _extract_sa_project_id(obj)
+            if not project_id:
+                errors.append(f"{src_label}: 服务账号 JSON 缺少 project_id")
+                return
+
+            compact_sa: Dict[str, Any] = {
+                "type": "service_account",
+                "project_id": project_id,
+                "client_email": client_email,
+                "private_key": normalized_pem,
+            }
+            if obj.get("private_key_id"):
+                compact_sa["private_key_id"] = str(obj["private_key_id"]).strip()
+            tok_uri = str(obj.get("token_uri") or "").strip()
+            if tok_uri and tok_uri != "https://oauth2.googleapis.com/token":
+                compact_sa["token_uri"] = tok_uri
+
+            ch = default_channel if default_channel in ("vertex", "aistudio") else "vertex"
+            t = default_tier if default_tier in ("pro", "free") else ("free" if ch == "aistudio" else "pro")
+            sa_short = client_email.split("@")[0]
+            note = _sanitize_note(f"{clean_prefix} ({project_id})") if clean_prefix else _sanitize_note(f"SA:{project_id} ({sa_short})")
+            entries.append({
+                "key": encode_gcli_cred(compact_sa),
+                "tier": t,
+                "channel": ch,
+                "note": note,
+                "cred_type": "service_account",
+                "needs_project_lookup": False,
+                "raw_cred": None,
+                "balance_usd": None,
+                "spent_usd": 0.0,
+            })
+            return
+
+        # 2. Authorized User / ADC OAuth JSON
+        if obj.get("type") == "authorized_user" or "refresh_token" in obj:
+            refresh_token = str(obj.get("refresh_token") or "").strip()
+            client_id = str(obj.get("client_id") or "").strip()
+            client_secret = str(obj.get("client_secret") or "").strip()
+            if not (refresh_token and client_id and client_secret):
+                errors.append(f"{src_label}: OAuth 凭证缺少 client_id / client_secret / refresh_token")
+                return
+            project_id = _extract_sa_project_id(obj)
+            compact_oa: Dict[str, Any] = {
+                "type": "authorized_user",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+            }
+            if project_id:
+                compact_oa["project_id"] = project_id
+            tok_uri = str(obj.get("token_uri") or "").strip()
+            if tok_uri and tok_uri != "https://oauth2.googleapis.com/token":
+                compact_oa["token_uri"] = tok_uri
+
+            ch = default_channel if default_channel in ("vertex", "aistudio") else "vertex"
+            t = default_tier if default_tier in ("pro", "free") else ("free" if ch == "aistudio" else "pro")
+            if clean_prefix:
+                note = _sanitize_note(f"{clean_prefix} ({project_id})") if project_id else clean_prefix
+            else:
+                note = _sanitize_note(f"OAuth:{project_id}") if project_id else (file_stem or "OAuth凭证")
+            needs_lookup = not bool(project_id)
+            entries.append({
+                "key": encode_gcli_cred(compact_oa),
+                "tier": t,
+                "channel": ch,
+                "note": note,
+                "cred_type": "authorized_user",
+                "needs_project_lookup": needs_lookup,
+                "raw_cred": compact_oa if needs_lookup else None,
+                "balance_usd": None,
+                "spent_usd": 0.0,
+            })
+            return
+
+        # 3. Proxy backup / container wrapper dict (e.g. config_data.json)
+        for wrapper_key in ("keys", "credentials", "accounts", "service_accounts"):
+            if isinstance(obj.get(wrapper_key), list):
+                _walk(obj[wrapper_key])
+                return
+
+        # 4. Single key wrapper item from config_data.json or custom export
+        if isinstance(obj.get("key"), str) or isinstance(obj.get("api_key"), str):
+            raw_k = str(obj.get("key") or obj.get("api_key") or "").strip()
+            if not raw_k:
+                errors.append(f"{src_label}: 密钥字段为空")
+                return
+            item_ch = str(obj.get("channel") or "").strip()
+            if item_ch not in ("vertex", "aistudio"):
+                item_ch = default_channel if default_channel in ("vertex", "aistudio") else (
+                    "vertex" if (raw_k.startswith("GCLI:") or raw_k.startswith("AQ.")) else "aistudio"
+                )
+            item_tier = str(obj.get("tier") or "").strip()
+            if item_tier not in ("pro", "free"):
+                item_tier = default_tier if default_tier in ("pro", "free") else ("free" if item_ch == "aistudio" else "pro")
+            item_note = _sanitize_note(str(obj.get("note") or "")) or clean_prefix or file_stem
+            entries.append({
+                "key": raw_k,
+                "tier": item_tier,
+                "channel": item_ch,
+                "note": item_note,
+                "cred_type": detect_gcli_cred_type(raw_k) if raw_k.startswith("GCLI:") else "",
+                "needs_project_lookup": False,
+                "raw_cred": None,
+                "balance_usd": obj.get("balance_usd"),
+                "spent_usd": float(obj.get("spent_usd") or 0.0),
+            })
+            return
+
+        # 5. OAuth Client Secrets JSON (installed / web)
+        if "installed" in obj or "web" in obj:
+            errors.append(
+                f"{src_label}: 这是 OAuth 客户端密钥文件（仅含 client_id/client_secret，不含私钥或 refresh_token）。"
+                "请改传 GCP 服务账号密钥 JSON（type: service_account），或使用上方「方式一」网页授权登录！"
+            )
+            return
+
+        errors.append(f"{src_label}: 无法识别的 JSON 凭证结构（未找到 service_account 私钥或 authorized_user refresh_token）")
+
+    _walk(data)
+    return entries, errors
 
 
 def _resolve_keep_alive_env(raw_val: str) -> str:
@@ -556,10 +862,95 @@ class KeyPool:
         except Exception:
             pass
 
+    @staticmethod
+    def build_key_entry(
+        key: str,
+        tier: str = "pro",
+        channel: str = "",
+        note: str = "",
+        balance_usd: Optional[float] = None,
+        spent_usd: float = 0.0,
+        last_error: str = "",
+    ) -> Dict[str, Any]:
+        clean_tier = tier if tier in ("pro", "free") else "pro"
+        clean_ch = channel if channel in ("vertex", "aistudio") else (
+            "vertex" if (key.startswith("GCLI:") or key.startswith("AQ.")) else "aistudio"
+        )
+        if balance_usd is None:
+            balance_usd = KeyPool._infer_initial_balance(note, clean_tier, clean_ch)
+        return {
+            "key": key,
+            "tier": clean_tier,
+            "channel": clean_ch,
+            "note": note,
+            "enabled": True,
+            "success": 0,
+            "fail": 0,
+            "last_error": last_error,
+            "last_used": "-",
+            "balance_usd": balance_usd,
+            "spent_usd": float(spent_usd or 0.0),
+            "last_cost_usd": 0.0,
+            "last_tokens": "",
+        }
+
     def add_keys(self, raw_text: str, tier: str = "pro", note: str = "") -> int:
         added = 0
+        self._last_parse_errors: List[str] = []
         if tier not in ("pro", "free"):
             tier = "pro"
+        stripped = (raw_text or "").strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            parsed_objs: List[Any] = []
+            try:
+                parsed_objs = [json.loads(stripped)]
+            except Exception:
+                # Support pasting multiple raw JSON objects consecutively
+                decoder = json.JSONDecoder()
+                idx = 0
+                n = len(stripped)
+                while idx < n:
+                    while idx < n and stripped[idx].isspace():
+                        idx += 1
+                    if idx >= n:
+                        break
+                    try:
+                        obj, next_idx = decoder.raw_decode(stripped, idx)
+                        parsed_objs.append(obj)
+                        idx = next_idx
+                    except Exception:
+                        parsed_objs = []
+                        break
+            if not parsed_objs:
+                self._last_parse_errors = ["JSON 格式解析失败，请检查括号与引号是否完整"]
+                return 0
+            all_errors: List[str] = []
+            for p_obj in parsed_objs:
+                entries, errs = parse_json_credentials(
+                    p_obj,
+                    source_name="粘贴JSON",
+                    default_tier=tier,
+                    default_channel="",
+                    note_prefix=note,
+                )
+                all_errors.extend(errs)
+                for entry in entries:
+                    k = entry["key"]
+                    if k and not any(item["key"] == k for item in self.keys):
+                        self.keys.append(self.build_key_entry(
+                            key=k,
+                            tier=entry.get("tier", tier),
+                            channel=entry.get("channel", ""),
+                            note=entry.get("note", ""),
+                            balance_usd=entry.get("balance_usd"),
+                            spent_usd=entry.get("spent_usd", 0.0),
+                        ))
+                        added += 1
+            self._last_parse_errors = all_errors
+            if added:
+                self.save()
+            return added
+
         for raw in raw_text.replace("\r", "\n").replace(",", "\n").split("\n"):
             line = raw.strip()
             if not line:
@@ -595,26 +986,15 @@ class KeyPool:
             else:
                 k = line
                 item_note = note
-            if not item_channel:
-                item_channel = "vertex" if (k.startswith("GCLI:") or k.startswith("AQ.")) else "aistudio"
-            if bal_val is None:
-                bal_val = self._infer_initial_balance(item_note, item_tier, item_channel)
             if k and not any(item["key"] == k for item in self.keys):
-                self.keys.append({
-                    "key": k,
-                    "tier": item_tier,
-                    "channel": item_channel,
-                    "note": item_note,
-                    "enabled": True,
-                    "success": 0,
-                    "fail": 0,
-                    "last_error": "",
-                    "last_used": "-",
-                    "balance_usd": bal_val,
-                    "spent_usd": spent_val,
-                    "last_cost_usd": 0.0,
-                    "last_tokens": ""
-                })
+                self.keys.append(self.build_key_entry(
+                    key=k,
+                    tier=item_tier,
+                    channel=item_channel,
+                    note=item_note,
+                    balance_usd=bal_val,
+                    spent_usd=spent_val,
+                ))
                 added += 1
         self.save()
         return added
@@ -832,9 +1212,11 @@ async def admin_status():
             free_env_list.append(export_item)
 
         masked = k[:6] + "****" + k[-4:] if len(k) > 12 else k[:3] + "***"
+        cred_type = detect_gcli_cred_type(k) if k.startswith("GCLI:") else ""
         masked_keys.append({
             "index": idx,
             "masked_key": masked,
+            "cred_type": cred_type,
             "full_key": k,
             "tier": tier,
             "channel": channel,
@@ -907,7 +1289,174 @@ async def admin_add_keys(data: Dict[str, str]):
         tier=data.get("tier", "pro"),
         note=data.get("note", "")
     )
-    return {"ok": True, "added": added}
+    return {"ok": True, "added": added, "errors": getattr(pool, "_last_parse_errors", [])}
+
+
+@app.post("/api/admin/keys/import-json", dependencies=[Depends(verify_admin)])
+async def admin_import_json_keys(data: Dict[str, Any]):
+    files = data.get("files")
+    if not isinstance(files, list) or not files:
+        raise HTTPException(status_code=400, detail="请先选择或拖入至少一个 .json 凭证文件")
+    if len(files) > 50:
+        raise HTTPException(status_code=400, detail="单次最多导入 50 个 JSON 文件")
+
+    mode = str(data.get("mode", "auto")).strip()
+    if mode not in ("auto", "vertex", "aistudio"):
+        mode = "auto"
+    note_prefix = str(data.get("note", "")).strip()
+    auto_test = bool(data.get("auto_test", True))
+
+    default_channel = mode if mode in ("vertex", "aistudio") else ""
+    default_tier = "free" if mode == "aistudio" else "pro"
+
+    results: List[Dict[str, Any]] = []
+    added_count = 0
+    skipped_count = 0
+    failed_count = 0
+
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        for idx_f, f_obj in enumerate(files):
+            if not isinstance(f_obj, dict):
+                failed_count += 1
+                results.append({"file": f"文件#{idx_f + 1}", "status": "error", "msg": "上传数据格式无效"})
+                continue
+            fname = str(f_obj.get("name") or f"credential-{idx_f + 1}.json").strip()
+            raw_content = f_obj.get("content", "")
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                failed_count += 1
+                results.append({"file": fname, "status": "error", "msg": "文件内容为空"})
+                continue
+
+            try:
+                parsed = json.loads(raw_content)
+            except Exception as e:
+                failed_count += 1
+                results.append({"file": fname, "status": "error", "msg": f"JSON 格式解析失败: {e}"})
+                continue
+
+            entries, errs = parse_json_credentials(
+                parsed,
+                source_name=fname,
+                default_tier=default_tier,
+                default_channel=default_channel,
+                note_prefix=note_prefix,
+            )
+            for err in errs:
+                failed_count += 1
+                results.append({"file": fname, "status": "error", "msg": err})
+
+            for entry in entries:
+                if entry.get("needs_project_lookup") and isinstance(entry.get("raw_cred"), dict):
+                    try:
+                        raw_cred = dict(entry["raw_cred"])
+                        temp_key = encode_gcli_cred(raw_cred)
+                        access_token, _ = await resolve_gcli_token(temp_key, client)
+                        hdrs = {"Authorization": f"Bearer {access_token}"}
+                        r_proj = await client.get(
+                            "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE",
+                            headers=hdrs,
+                        )
+                        discovered_pid = ""
+                        if r_proj.status_code == 200:
+                            projs = r_proj.json().get("projects", [])
+                            if projs:
+                                discovered_pid = str(projs[0].get("projectId") or "").strip()
+                        discovered_email = ""
+                        try:
+                            r_info = await client.get("https://www.googleapis.com/oauth2/v2/userinfo", headers=hdrs)
+                            if r_info.status_code == 200:
+                                discovered_email = str(r_info.json().get("email") or "").strip()
+                        except Exception:
+                            pass
+                        if not discovered_pid:
+                            _gcli_token_cache.pop(temp_key, None)
+                            failed_count += 1
+                            results.append({
+                                "file": fname,
+                                "status": "error",
+                                "msg": "OAuth 凭证缺少 project_id，且未在该账号下查到活跃 GCP 项目",
+                            })
+                            continue
+                        raw_cred["project_id"] = discovered_pid
+                        new_encoded_key = encode_gcli_cred(raw_cred)
+                        cached_tok = _gcli_token_cache.pop(temp_key, None)
+                        if cached_tok:
+                            _gcli_token_cache[new_encoded_key] = (cached_tok[0], cached_tok[1], discovered_pid)
+                        entry["key"] = new_encoded_key
+                        clean_p = _sanitize_note(note_prefix)
+                        if clean_p:
+                            entry["note"] = _sanitize_note(f"{clean_p} ({discovered_pid})")
+                        elif discovered_email:
+                            entry["note"] = _sanitize_note(f"{discovered_email} ({discovered_pid})")
+                        else:
+                            entry["note"] = _sanitize_note(f"OAuth:{discovered_pid}")
+                    except Exception as e:
+                        failed_count += 1
+                        results.append({"file": fname, "status": "error", "msg": f"自动发现 GCP 项目 ID 失败: {e}"})
+                        continue
+
+                k = entry["key"]
+                if any(it["key"] == k for it in pool.keys):
+                    skipped_count += 1
+                    results.append({
+                        "file": fname,
+                        "status": "skipped",
+                        "note": entry.get("note", ""),
+                        "msg": "该凭证已在轮询池中，已跳过重复导入",
+                    })
+                    continue
+
+                new_item = pool.build_key_entry(
+                    key=k,
+                    tier=entry.get("tier", default_tier),
+                    channel=entry.get("channel", default_channel),
+                    note=entry.get("note", ""),
+                    balance_usd=entry.get("balance_usd"),
+                    spent_usd=entry.get("spent_usd", 0.0),
+                    last_error="✅ JSON凭证已导入",
+                )
+                pool.keys.append(new_item)
+                added_count += 1
+
+                tested_ok = None
+                detail_msg = "✅ 已导入轮询池"
+                if auto_test and k.startswith("GCLI:"):
+                    try:
+                        probe_res = await _probe_gcli_key(new_item, client, mode=mode, save_on_success=False)
+                        tested_ok = bool(probe_res.get("ok"))
+                        if tested_ok:
+                            detail_msg = probe_res.get("msg", "✅ 已导入并测活通过")
+                        else:
+                            probe_detail = probe_res.get("detail") or probe_res.get("msg") or "未调通"
+                            new_item["enabled"] = True
+                            new_item["last_error"] = f"⚠️ 已导入但测活未通: {probe_detail[:120]}"
+                            detail_msg = new_item["last_error"]
+                    except Exception as e:
+                        tested_ok = False
+                        new_item["enabled"] = True
+                        new_item["last_error"] = f"⚠️ 已导入但测活异常: {str(e)[:120]}"
+                        detail_msg = new_item["last_error"]
+
+                results.append({
+                    "file": fname,
+                    "status": "added",
+                    "tested_ok": tested_ok,
+                    "note": new_item.get("note", ""),
+                    "channel": new_item.get("channel", ""),
+                    "tier": new_item.get("tier", ""),
+                    "msg": detail_msg,
+                })
+
+    if added_count > 0:
+        pool.save()
+
+    return {
+        "ok": True,
+        "added": added_count,
+        "skipped": skipped_count,
+        "failed": failed_count,
+        "results": results,
+    }
 
 
 @app.post("/api/admin/keys/toggle", dependencies=[Depends(verify_admin)])
@@ -1032,6 +1581,108 @@ def ensure_vertex_role(body_bytes: bytes) -> bytes:
         return body_bytes
 
 
+async def _probe_gcli_key(
+    item: Dict[str, Any],
+    client: httpx.AsyncClient,
+    mode: str = "auto",
+    save_on_success: bool = True,
+) -> Dict[str, Any]:
+    key = item["key"]
+    access_token, project_id = await resolve_gcli_token(key, client)
+    if not project_id:
+        raise RuntimeError("GCLI 凭证中缺少 project_id")
+
+    test_body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 1}}
+    last_vx_err = ""
+    last_ai_err = ""
+
+    def _err_snippet(resp: httpx.Response) -> str:
+        try:
+            msg = resp.json().get("error", {}).get("message", "")
+        except Exception:
+            msg = resp.text or ""
+        return f"HTTP {resp.status_code}" + (f": {msg[:90]}" if msg else "")
+
+    async def _try_gcli_vertex() -> Optional[Dict[str, Any]]:
+        nonlocal last_vx_err
+        vx_headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+        for vpm in ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]:
+            v_url = f"https://aiplatform.googleapis.com/v1beta1/projects/{project_id}/locations/global/publishers/google/models/{vpm}:generateContent"
+            r_v = await client.post(v_url, headers=vx_headers, json=test_body)
+            if r_v.status_code == 200:
+                is_pro = "pro" in vpm
+                item["tier"] = "pro" if is_pro else "free"
+                item["channel"] = "vertex"
+                item["enabled"] = True
+                item["last_error"] = f"✅ Vertex赠金通道可跑 {vpm} ({project_id})"
+                if save_on_success:
+                    pool.save()
+                return {
+                    "ok": True,
+                    "model": vpm,
+                    "msg": f"🎉 测活成功！已走【🏛️ Vertex 赠金通道】激活 {vpm}（项目 {project_id}），归入【{'💎 赠金/Pro池' if is_pro else '⚡ 免费/Flash池'}】！",
+                }
+            last_vx_err = _err_snippet(r_v)
+            if r_v.status_code in (401, 403):
+                break
+        return None
+
+    async def _try_gcli_aistudio() -> Optional[Dict[str, Any]]:
+        nonlocal last_ai_err
+        ai_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "x-goog-user-project": project_id,
+            "Content-Type": "application/json",
+        }
+        for fm in ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]:
+            a_url = f"{GOOGLE_BASE_URL}/v1beta/models/{fm}:generateContent"
+            r_a = await client.post(a_url, headers=ai_headers, json=test_body)
+            if r_a.status_code == 200:
+                is_pro = "pro" in fm
+                item["tier"] = "pro" if is_pro else "free"
+                item["channel"] = "aistudio"
+                item["enabled"] = True
+                pool_name = "💎Pro池" if is_pro else "⚡免费/Flash池"
+                item["last_error"] = f"✅ 普通通道可跑 {fm} ({pool_name})"
+                if save_on_success:
+                    pool.save()
+                return {
+                    "ok": True,
+                    "model": fm,
+                    "msg": f"🌱 测活成功！已走【🌱 普通 AIStudio 通道（不扣Vertex赠金）】激活 {fm}，归入【{pool_name}】！",
+                }
+            last_ai_err = _err_snippet(r_a)
+            if r_a.status_code in (401, 403):
+                break
+        return None
+
+    if mode == "vertex":
+        res = await _try_gcli_vertex()
+    elif mode == "aistudio":
+        res = await _try_gcli_aistudio()
+    else:
+        prefer_aistudio = item.get("channel") == "aistudio"
+        if prefer_aistudio:
+            res = await _try_gcli_aistudio() or await _try_gcli_vertex()
+        else:
+            res = await _try_gcli_vertex() or await _try_gcli_aistudio()
+
+    if res:
+        return res
+
+    detail_parts = []
+    if last_vx_err:
+        detail_parts.append(f"Vertex[{last_vx_err}]")
+    if last_ai_err:
+        detail_parts.append(f"AIStudio[{last_ai_err}]")
+    detail = " / ".join(detail_parts) or "通道均未调通"
+    return {
+        "ok": False,
+        "detail": detail,
+        "msg": f"❌ 该凭证在所选通道未调通: {detail}",
+    }
+
+
 @app.post("/api/admin/keys/test", dependencies=[Depends(verify_admin)])
 async def admin_test_key(data: Dict[str, Any]):
     idx = data.get("index", -1)
@@ -1044,67 +1695,13 @@ async def admin_test_key(data: Dict[str, Any]):
         try:
             test_body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 1}}
 
-            # 0. 如果是 GCLI: 开头的 Google OAuth 凭证，根据当前所选通道（或双通道自动回退）测活
+            # 0. 如果是 GCLI: 开头的 Google 凭证（OAuth 或 Service Account JSON），按当前通道测活
             if key.startswith("GCLI:"):
-                access_token, project_id = await resolve_gcli_token(key, client)
-                if not project_id:
-                    raise RuntimeError("GCLI 凭证中缺少 project_id")
-                prefer_aistudio = item.get("channel") == "aistudio"
-
-                async def _try_gcli_vertex():
-                    for vpm in ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]:
-                        v_url = f"https://aiplatform.googleapis.com/v1/projects/{project_id}/locations/global/publishers/google/models/{vpm}:generateContent"
-                        r_v = await client.post(
-                            v_url,
-                            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
-                            json=test_body
-                        )
-                        if r_v.status_code == 200:
-                            is_pro = "pro" in vpm
-                            item["tier"] = "pro" if is_pro else "free"
-                            item["channel"] = "vertex"
-                            item["enabled"] = True
-                            item["last_error"] = f"✅ Vertex赠金通道可跑 {vpm} ({project_id})"
-                            pool.save()
-                            return {
-                                "ok": True,
-                                "msg": f"🎉 测活成功！已走【🏛️ Vertex 赠金通道】激活 {vpm}（抵扣 GCP 赠金），归入【💎 赠金/Pro池】！"
-                            }
-                    return None
-
-                async def _try_gcli_aistudio():
-                    ai_headers = {
-                        "Authorization": f"Bearer {access_token}",
-                        "x-goog-user-project": project_id,
-                        "Content-Type": "application/json"
-                    }
-                    for fm in ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]:
-                        a_url = f"{GOOGLE_BASE_URL}/v1beta/models/{fm}:generateContent"
-                        r_a = await client.post(a_url, headers=ai_headers, json=test_body)
-                        if r_a.status_code == 200:
-                            is_pro = "pro" in fm
-                            item["tier"] = "pro" if is_pro else "free"
-                            item["channel"] = "aistudio"
-                            item["enabled"] = True
-                            pool_name = "💎Pro池" if is_pro else "⚡免费/Flash池"
-                            item["last_error"] = f"✅ 普通通道可跑 {fm} ({pool_name})"
-                            pool.save()
-                            return {
-                                "ok": True,
-                                "msg": f"🌱 测活成功！已走【🌱 普通 AIStudio 通道（不扣Vertex赠金）】激活 {fm}，归入【{pool_name}】！"
-                            }
-                    return None
-
-                if prefer_aistudio:
-                    res = await _try_gcli_aistudio() or await _try_gcli_vertex()
-                else:
-                    res = await _try_gcli_vertex() or await _try_gcli_aistudio()
-
-                if res:
-                    return res
-
+                res = await _probe_gcli_key(item, client, mode="auto", save_on_success=True)
+                if res.get("ok"):
+                    return {"ok": True, "msg": res["msg"]}
                 item["enabled"] = False
-                item["last_error"] = "❌ 该账号在 Vertex 与普通 AIStudio 通道均未调通"
+                item["last_error"] = res.get("msg", "❌ 该账号在 Vertex 与普通 AIStudio 通道均未调通")
                 pool.save()
                 return {"ok": False, "msg": item["last_error"]}
 
@@ -2303,6 +2900,9 @@ INDEX_HTML = """<!DOCTYPE html>
   .stat-val { font-size: 20px; font-weight: bold; color: #60a5fa; margin-top: 4px; }
   .form-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .act-btns { display: flex; gap: 6px; align-items: center; }
+  .drop-zone { border: 2px dashed #475569; background: #0f172a; border-radius: 12px; padding: 22px 16px; text-align: center; cursor: pointer; transition: border-color 0.2s, background 0.2s; margin-bottom: 10px; }
+  .drop-zone:hover, .drop-zone.dragover { border-color: #38bdf8; background: rgba(56,189,248,0.12); }
+  .import-log { background: #090d16; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; margin-top: 10px; font-size: 13px; line-height: 1.6; max-height: 220px; overflow-y: auto; }
 
   /* 手机端自适应卡片布局，告别竖排挤成一团 */
   @media (max-width: 768px) {
@@ -2423,8 +3023,40 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="card" style="border: 1px solid rgba(56,189,248,0.45);">
+      <h3>📁 方式二：上传 / 拖拽 JSON 凭证文件（支持 GCP 服务账号 <code>service_account.json</code> & OAuth JSON，可一次拖多个！）</h3>
+      <p style="margin:4px 0 12px;color:var(--muted);font-size:13px;">
+        支持直接拖入或点击选择从 Google Cloud 下载的服务账号私钥 <code>.json</code>、OAuth/ADC <code>.json</code> 或本面板 <code>config_data.json</code> 备份，自动转为 <code>GCLI:</code> 凭证并入池（支持 Render 环境变量备份导出）。
+      </p>
+      <div class="form-two-col">
+        <div>
+          <label style="font-size:13px;color:var(--muted);display:block;margin-bottom:4px;">默认调用通道 / 测活策略：</label>
+          <select id="jsonModeSelect">
+            <option value="auto">🤖 自动检测（优先 Vertex 赠金通道，不行再测普通通道）</option>
+            <option value="vertex">🏛️ 强制走 Vertex 赠金通道（花 GCP 赠金，支持 Pro）</option>
+            <option value="aistudio">🌱 强制走普通 AI Studio 通道（不用赠金，走免费额度）</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:13px;color:var(--muted);display:block;margin-bottom:4px;">备注前缀（选填，留空自动填项目 ID / 邮箱）：</label>
+          <input type="text" id="jsonNoteInput" placeholder="例如：300刀服务账号 / 朋友送的号">
+        </div>
+      </div>
+      <input type="file" id="jsonFileInput" accept=".json,application/json" multiple style="display:none;">
+      <div id="jsonDropZone" class="drop-zone">
+        <div style="font-size:26px;margin-bottom:6px;">📂</div>
+        <div style="font-weight:600;color:#e2e8f0;">把 <code>.json</code> 凭证文件拖到这里，或点击此处选择文件</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px;">支持同时上传多个 .json 文件（单文件 ≤ 2MB）</div>
+      </div>
+      <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;color:#cbd5e1;cursor:pointer;margin-top:4px;">
+        <input type="checkbox" id="jsonAutoTest" checked style="width:auto;margin:3px 0 0 0;">
+        <span>⚡ 导入后自动测活并识别可用通道（推荐）</span>
+      </label>
+      <div id="jsonImportStatus" class="import-log" style="display:none;"></div>
+    </div>
+
     <div class="card">
-      <h3>➕ 方式二：批量粘贴 API Key（支持 <code>GCLI:</code> 凭证、<code>AQ.</code> 开头与 <code>AIza</code> 开头）</h3>
+      <h3>➕ 方式三：批量粘贴 API Key / 原始 JSON 文本（支持直接贴 JSON 内容、<code>GCLI:</code>、<code>AQ.</code> 与 <code>AIza</code>）</h3>
       <div class="form-two-col">
         <div>
           <label style="font-size:13px;color:var(--muted);display:block;margin-bottom:4px;">选择账号层级分组：</label>
@@ -2438,7 +3070,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <input type="text" id="newNote" placeholder="例如：大号赠金300刀 / 小号免费">
         </div>
       </div>
-      <textarea id="newKeys" rows="3" placeholder="一行一个 API Key，例如：\nGCLI:eyJxxxxxxxxxxxxxx#40刀赠金号\nAIzaSyxxxxxxxxxxxxxxx#免费小号"></textarea>
+      <textarea id="newKeys" rows="3" placeholder="一行一个 API Key，也可直接整段粘贴 service_account.json 内容，例如：&#10;GCLI:eyJxxxxxxxxxxxxxx#40刀赠金号&#10;AIzaSyxxxxxxxxxxxxxxx#免费小号"></textarea>
       <button onclick="addKeys()">添加到轮询池</button>
     </div>
 
@@ -2746,10 +3378,16 @@ function renderData(data) {
       ? `<div style="font-size:11px;color:#cbd5e1;margin-top:3px;">本条: <b style="color:#fbbf24">$${lastCost.toFixed(4)}</b> (≈¥${(lastCost*7.25).toFixed(2)}) | 累计: $${itemSpent.toFixed(4)}</div>`
       : `<div style="font-size:11px;color:#64748b;margin-top:2px;">发消息后自动统计每条花费</div>`;
 
+    const credBadge = item.cred_type === "service_account"
+      ? `<span class="badge vx" style="cursor:default;font-size:10px;padding:2px 6px;margin-left:4px;">JSON服务账号</span>`
+      : (item.cred_type === "authorized_user"
+        ? `<span class="badge free" style="cursor:default;font-size:10px;padding:2px 6px;margin-left:4px;">OAuth</span>`
+        : "");
+
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td data-label="序号">#${item.index + 1}</td>
-      <td data-label="密钥"><code>${item.masked_key}</code></td>
+      <td data-label="密钥"><code>${item.masked_key}</code>${credBadge}</td>
       <td data-label="层级分组 (点击切换)">${tierBadge}</td>
       <td data-label="调用通道 (点击切换)">${chBadge}</td>
       <td data-label="💰 赠金余额 / 账单" style="cursor:pointer;" title="点击校准/设置该账号的当前剩余赠金美元数" onclick="editBalance(${item.index}, '${hasBal ? item.balance_usd : ''}')">
@@ -2783,15 +3421,159 @@ function copyText(inputId, customMsg) {
   alert(customMsg || "已复制到剪贴板！去 Render 的 Environment Variables 粘贴即可。");
 }
 
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function setupJsonDropZone() {
+  const dropZone = document.getElementById("jsonDropZone");
+  const fileInput = document.getElementById("jsonFileInput");
+  if (!dropZone || !fileInput) return;
+
+  dropZone.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", (e) => {
+    if (e.target.files && e.target.files.length > 0) {
+      handleJsonFiles(e.target.files);
+      e.target.value = "";
+    }
+  });
+
+  ["dragenter", "dragover"].forEach(evtName => {
+    dropZone.addEventListener(evtName, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.add("dragover");
+    });
+  });
+
+  ["dragleave", "drop"].forEach(evtName => {
+    dropZone.addEventListener(evtName, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.remove("dragover");
+    });
+  });
+
+  dropZone.addEventListener("drop", (e) => {
+    const dt = e.dataTransfer;
+    if (dt && dt.files && dt.files.length > 0) {
+      handleJsonFiles(dt.files);
+    }
+  });
+
+  // Prevent browser tab navigation if user drops slightly outside the dropzone
+  ["dragover", "drop"].forEach(evtName => {
+    window.addEventListener(evtName, (e) => {
+      const mainView = document.getElementById("mainView");
+      if (mainView && mainView.style.display !== "none") {
+        e.preventDefault();
+      }
+    });
+  });
+}
+setupJsonDropZone();
+
+async function handleJsonFiles(fileList) {
+  const statusEl = document.getElementById("jsonImportStatus");
+  const filesArr = Array.from(fileList || []);
+  if (!filesArr.length) return;
+
+  const mode = (document.getElementById("jsonModeSelect") || {}).value || "auto";
+  const note = ((document.getElementById("jsonNoteInput") || {}).value || "").trim();
+  const autoTestEl = document.getElementById("jsonAutoTest");
+  const auto_test = autoTestEl ? !!autoTestEl.checked : true;
+
+  if (filesArr.length > 50) {
+    alert("❌ 单次最多选择或拖入 50 个 JSON 文件");
+    return;
+  }
+
+  const payloadFiles = [];
+  const localErrors = [];
+  for (const f of filesArr) {
+    if (f.size > 2 * 1024 * 1024) {
+      localErrors.push(`❌ <b>${escapeHtml(f.name)}</b>：文件超过 2MB 限制，已跳过`);
+      continue;
+    }
+    try {
+      const content = await f.text();
+      payloadFiles.push({name: f.name, content});
+    } catch (e) {
+      localErrors.push(`❌ <b>${escapeHtml(f.name)}</b>：读取失败（${escapeHtml(e)}）`);
+    }
+  }
+
+  if (statusEl) {
+    statusEl.style.display = "block";
+    statusEl.innerHTML = `<div style="color:#38bdf8;">⏳ 正在解析并导入 ${payloadFiles.length} 个 JSON 文件${auto_test ? "（含自动测活，请稍候）" : ""}...</div>`;
+  }
+
+  if (!payloadFiles.length) {
+    if (statusEl) statusEl.innerHTML = localErrors.join("<br>") || "❌ 没有可读取的 JSON 文件";
+    return;
+  }
+
+  try {
+    const r = await fetch("/api/admin/keys/import-json", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "x-admin-password": pwd},
+      body: JSON.stringify({files: payloadFiles, mode, note, auto_test})
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      if (statusEl) statusEl.innerHTML = `<div style="color:#f87171;">❌ 导入失败：${escapeHtml(data.detail || data.msg || ("HTTP " + r.status))}</div>`;
+      return;
+    }
+
+    const lines = [...localErrors];
+    lines.push(`<div style="font-weight:600;color:#e2e8f0;margin-bottom:4px;">📦 导入完成：新增 <b>${data.added}</b> 个，跳过重复 <b>${data.skipped}</b> 个，失败 <b>${data.failed + localErrors.length}</b> 个</div>`);
+    (data.results || []).forEach(res => {
+      const icon = res.status === "added" ? (res.tested_ok === false ? "⚠️" : "✅") : (res.status === "skipped" ? "⏭️" : "❌");
+      const color = res.status === "added" ? (res.tested_ok === false ? "#fbbf24" : "#34d399") : (res.status === "skipped" ? "#94a3b8" : "#f87171");
+      lines.push(`<div style="color:${color};">${icon} <b>${escapeHtml(res.file)}</b>：${escapeHtml(res.msg)}</div>`);
+    });
+    if (statusEl) statusEl.innerHTML = lines.join("");
+    if (data.added > 0 && document.getElementById("jsonNoteInput")) {
+      document.getElementById("jsonNoteInput").value = "";
+    }
+    await loadStatus();
+  } catch (e) {
+    if (statusEl) statusEl.innerHTML = `<div style="color:#f87171;">❌ 请求异常：${escapeHtml(e)}</div>`;
+  }
+}
+
 async function addKeys() {
   const text = document.getElementById("newKeys").value;
   const tier = document.getElementById("newTier").value;
   const note = document.getElementById("newNote").value;
   if (!text.trim()) return;
-  await fetch("/api/admin/keys", {
+  const r = await fetch("/api/admin/keys", {
     method: "POST", headers: {"Content-Type": "application/json", "x-admin-password": pwd},
     body: JSON.stringify({keys: text, tier, note})
   });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    alert("❌ 添加失败：" + (res.detail || ("HTTP " + r.status)));
+    return;
+  }
+  const added = Number(res.added || 0);
+  const errs = Array.isArray(res.errors) ? res.errors : [];
+  if (errs.length > 0 && added === 0) {
+    alert("❌ 未能识别：\\n" + errs.join("\\n"));
+    return;
+  }
+  if (added === 0) {
+    alert("ℹ️ 未新增任何 Key（可能已存在重复凭证，或内容为空）。");
+  } else if (errs.length > 0) {
+    alert(`✅ 已新增 ${added} 个凭证，另有部分条目提示：\\n` + errs.join("\\n"));
+  } else {
+    alert(`✅ 已成功新增 ${added} 个密钥 / 凭证！`);
+  }
   document.getElementById("newKeys").value = "";
   document.getElementById("newNote").value = "";
   loadStatus();
