@@ -14,11 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.12.05"
+APP_VERSION = "2026.12.06"
 APP_CHANGELOG: List[str] = [
-    "新增「📁 JSON 凭证上传 / 拖拽识别」：支持直接点击上传或拖入多个 .json 文件（兼容 GCP 服务账号 service_account.json、ADC/OAuth 凭证及本面板 config_data.json 备份），导入后可自动测活与识别通道",
-    "新增服务账号（Service Account）原生 RS256 JWT 签发换 Token 支持，完整接入多区 Vertex 容灾、防误扣赠金保护与一键 .env 备份导出",
-    "批量粘贴框同步支持直接粘贴原始 JSON 文本，不再因逗号/换行被切碎",
+    "新增 Key 轮询池手动排序：电脑端支持按住 ⠿ 直接拖拽行调整顺序，手机端支持点击 ⬆️ / ⬇️ 按钮上下移动，排序自动保存并同步到 .env 备份导出",
+    "保留「📁 JSON 凭证上传 / 拖拽识别」：支持直接上传或拖入 GCP 服务账号 service_account.json、OAuth/ADC JSON 及备份文件",
+    "保持均衡轮询调度与「🛡️ 防误扣赠金保护」，按需手动启停账号即可",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -1528,6 +1528,26 @@ async def admin_delete_key(data: Dict[str, Any]):
     return {"ok": True}
 
 
+@app.post("/api/admin/keys/reorder", dependencies=[Depends(verify_admin)])
+async def admin_reorder_key(data: Dict[str, Any]):
+    raw_from = data.get("from_index")
+    raw_to = data.get("to_index")
+    if isinstance(raw_from, bool) or isinstance(raw_to, bool) or raw_from is None or raw_to is None:
+        raise HTTPException(status_code=400, detail="无效的排序索引")
+    try:
+        from_idx = int(raw_from)
+        to_idx = int(raw_to)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="无效的排序索引")
+    if not (0 <= from_idx < len(pool.keys)) or not (0 <= to_idx < len(pool.keys)):
+        raise HTTPException(status_code=400, detail="排序索引超出范围")
+    if from_idx != to_idx:
+        moved = pool.keys.pop(from_idx)
+        pool.keys.insert(to_idx, moved)
+        pool.save()
+    return {"ok": True}
+
+
 @app.post("/api/admin/keepalive", dependencies=[Depends(verify_admin)])
 async def admin_set_keepalive(data: Dict[str, str]):
     pool.keep_alive_url = _resolve_keep_alive_env(data.get("url", ""))
@@ -2903,6 +2923,15 @@ INDEX_HTML = """<!DOCTYPE html>
   .drop-zone { border: 2px dashed #475569; background: #0f172a; border-radius: 12px; padding: 22px 16px; text-align: center; cursor: pointer; transition: border-color 0.2s, background 0.2s; margin-bottom: 10px; }
   .drop-zone:hover, .drop-zone.dragover { border-color: #38bdf8; background: rgba(56,189,248,0.12); }
   .import-log { background: #090d16; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; margin-top: 10px; font-size: 13px; line-height: 1.6; max-height: 220px; overflow-y: auto; }
+  .drag-handle { cursor: grab; color: #94a3b8; user-select: none; font-size: 16px; line-height: 1; padding: 2px 4px; }
+  .drag-handle:active { cursor: grabbing; }
+  .order-cell { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .sort-btns { display: inline-flex; gap: 4px; align-items: center; }
+  .sort-btn { background: #334155; color: #e2e8f0; border: none; border-radius: 6px; padding: 2px 6px; font-size: 12px; cursor: pointer; line-height: 1.2; }
+  .sort-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+  tr.key-row.dragging { opacity: 0.45; }
+  tr.key-row.drag-over-top { box-shadow: inset 0 3px 0 0 #38bdf8; }
+  tr.key-row.drag-over-bottom { box-shadow: inset 0 -3px 0 0 #38bdf8; }
 
   /* 手机端自适应卡片布局，告别竖排挤成一团 */
   @media (max-width: 768px) {
@@ -2915,6 +2944,7 @@ INDEX_HTML = """<!DOCTYPE html>
     .stat-val { font-size: 17px; }
     .form-two-col { grid-template-columns: 1fr; gap: 0; }
     button { white-space: normal; line-height: 1.3; }
+    .sort-btn { padding: 4px 8px; flex: 0 0 auto; }
     table, thead, tbody, th, td, tr { display: block; }
     thead tr { display: none; }
     tbody tr {
@@ -3076,7 +3106,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-        <h3>🔑 当前 Key 轮询池（点击「层级」或「调用通道」标签均可随时手动切换！）</h3>
+        <h3>🔑 当前 Key 轮询池（支持拖拽或点 ⬆️/⬇️ 排序，点击「层级」或「调用通道」标签随时切换！）</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button onclick="testAllKeys()">⚡ 一键测活 & 自动分池</button>
           <button class="gold" onclick="showExportModal()">📋 一键复制 Render 环境变量 (防重启丢失)</button>
@@ -3115,7 +3145,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>序号</th><th>API Key</th><th>层级分组 (点击切换)</th><th>调用通道 (点击切换)</th><th>💰 赠金余额 / 单条账单 (点击校准)</th><th>备注</th><th>状态</th><th>成功/失败</th><th>最近状态 / 报错</th><th>操作</th></tr>
+            <tr><th>序号 / 排序</th><th>API Key</th><th>层级分组 (点击切换)</th><th>调用通道 (点击切换)</th><th>💰 赠金余额 / 单条账单 (点击校准)</th><th>备注</th><th>状态</th><th>成功/失败</th><th>最近状态 / 报错</th><th>操作</th></tr>
           </thead>
           <tbody id="keyTable"></tbody>
         </table>
@@ -3352,6 +3382,7 @@ function renderData(data) {
 
   const tbody = document.getElementById("keyTable");
   tbody.innerHTML = "";
+  const totalKeys = data.keys.length;
   data.keys.forEach(item => {
     const isPro = item.tier === "pro";
     const tierBadge = isPro
@@ -3385,8 +3416,20 @@ function renderData(data) {
         : "");
 
     const tr = document.createElement("tr");
+    tr.className = "key-row";
+    tr.draggable = totalKeys > 1;
+    tr.dataset.index = String(item.index);
     tr.innerHTML = `
-      <td data-label="序号">#${item.index + 1}</td>
+      <td data-label="序号 / 排序">
+        <div class="order-cell">
+          <span class="drag-handle" title="按住上下拖拽排序">⠿</span>
+          <span>#${item.index + 1}</span>
+          <span class="sort-btns">
+            <button type="button" class="sort-btn" title="上移" ${item.index === 0 ? "disabled" : ""} onclick="moveKey(${item.index}, ${item.index - 1})">⬆️</button>
+            <button type="button" class="sort-btn" title="下移" ${item.index === totalKeys - 1 ? "disabled" : ""} onclick="moveKey(${item.index}, ${item.index + 1})">⬇️</button>
+          </span>
+        </div>
+      </td>
       <td data-label="密钥"><code>${item.masked_key}</code>${credBadge}</td>
       <td data-label="层级分组 (点击切换)">${tierBadge}</td>
       <td data-label="调用通道 (点击切换)">${chBadge}</td>
@@ -3405,6 +3448,55 @@ function renderData(data) {
         <button class="danger" style="padding:5px 10px;font-size:12px;" onclick="deleteKey(${item.index})">删除</button>
       </div></td>
     `;
+    tr.addEventListener("dragstart", (e) => {
+      if (e.target && e.target.closest("button")) {
+        e.preventDefault();
+        return;
+      }
+      draggingKeyIndex = item.index;
+      tr.classList.add("dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(item.index));
+      }
+    });
+    tr.addEventListener("dragend", () => {
+      draggingKeyIndex = null;
+      document.querySelectorAll("#keyTable tr").forEach(row => {
+        row.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+      });
+    });
+    tr.addEventListener("dragover", (e) => {
+      if (draggingKeyIndex === null || draggingKeyIndex === item.index) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      const rect = tr.getBoundingClientRect();
+      const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+      tr.classList.toggle("drag-over-top", !isAfter);
+      tr.classList.toggle("drag-over-bottom", isAfter);
+    });
+    tr.addEventListener("dragleave", () => {
+      tr.classList.remove("drag-over-top", "drag-over-bottom");
+    });
+    tr.addEventListener("drop", (e) => {
+      if (draggingKeyIndex === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fromIdx = draggingKeyIndex;
+      const targetIdx = item.index;
+      const rect = tr.getBoundingClientRect();
+      const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+      const insertPos = isAfter ? targetIdx + 1 : targetIdx;
+      let toIdx = fromIdx < insertPos ? insertPos - 1 : insertPos;
+      toIdx = Math.max(0, Math.min(totalKeys - 1, toIdx));
+      draggingKeyIndex = null;
+      document.querySelectorAll("#keyTable tr").forEach(row => {
+        row.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+      });
+      if (toIdx !== fromIdx) {
+        moveKey(fromIdx, toIdx);
+      }
+    });
     tbody.appendChild(tr);
   });
 }
@@ -3430,6 +3522,8 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
+let draggingKeyIndex = null;
+
 function setupJsonDropZone() {
   const dropZone = document.getElementById("jsonDropZone");
   const fileInput = document.getElementById("jsonFileInput");
@@ -3445,6 +3539,7 @@ function setupJsonDropZone() {
 
   ["dragenter", "dragover"].forEach(evtName => {
     dropZone.addEventListener(evtName, (e) => {
+      if (draggingKeyIndex !== null) return;
       e.preventDefault();
       e.stopPropagation();
       dropZone.classList.add("dragover");
@@ -3453,13 +3548,15 @@ function setupJsonDropZone() {
 
   ["dragleave", "drop"].forEach(evtName => {
     dropZone.addEventListener(evtName, (e) => {
+      dropZone.classList.remove("dragover");
+      if (draggingKeyIndex !== null) return;
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.remove("dragover");
     });
   });
 
   dropZone.addEventListener("drop", (e) => {
+    if (draggingKeyIndex !== null) return;
     const dt = e.dataTransfer;
     if (dt && dt.files && dt.files.length > 0) {
       handleJsonFiles(dt.files);
@@ -3576,6 +3673,20 @@ async function addKeys() {
   }
   document.getElementById("newKeys").value = "";
   document.getElementById("newNote").value = "";
+  loadStatus();
+}
+
+async function moveKey(fromIndex, toIndex) {
+  const r = await fetch("/api/admin/keys/reorder", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "x-admin-password": pwd},
+    body: JSON.stringify({from_index: fromIndex, to_index: toIndex})
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    alert("❌ 调整顺序失败：" + (err.detail || ("HTTP " + r.status)));
+    return;
+  }
   loadStatus();
 }
 
