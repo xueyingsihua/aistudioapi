@@ -14,11 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.12.06"
+APP_VERSION = "2026.12.13"
 APP_CHANGELOG: List[str] = [
-    "新增 Key 轮询池手动排序：电脑端支持按住 ⠿ 直接拖拽行调整顺序，手机端支持点击 ⬆️ / ⬇️ 按钮上下移动，排序自动保存并同步到 .env 备份导出",
-    "保留「📁 JSON 凭证上传 / 拖拽识别」：支持直接上传或拖入 GCP 服务账号 service_account.json、OAuth/ADC JSON 及备份文件",
-    "保持均衡轮询调度与「🛡️ 防误扣赠金保护」，按需手动启停账号即可",
+    "升级 Vertex AI 实时计费表至 2026 年 12 月最新官方单价：精确区分 gemini-4-argon/carbon（$4/$20）、neon（$3/$15）、hydrogen（$1.5/$7.5）、3.1-pro（$2/$12）及 3.8/3.7-flash 促销/标准价自动切换",
+    "自动识别 Vertex 非 Global 地区节点 +10% 区域溢价（如 asia-southeast1、us-central1 等），并修正各代模型缓存读取折扣（Gemini 4 为 5%、Gemini 3/2.5 为 10%）",
+    "保留 Key 轮询池拖拽/⬆️⬇️排序、JSON 凭证上传识别与防误扣赠金保护",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -2095,6 +2095,47 @@ def detect_channel_label(url: str) -> str:
     return "AIStudio"
 
 
+def get_vertex_pricing_rates(
+    model_name: str,
+    used_ch: str,
+    in_tok: int,
+    now_ts: Optional[float] = None,
+) -> Tuple[float, float, float]:
+    """返回 Vertex AI 按百万 Tokens 的 (输入单价, 输出单价, 缓存读取单价)，含非 Global 节点 +10% 溢价"""
+    m_low = (model_name or "").lower()
+    is_non_global = (used_ch or "").startswith("Vertex-") and used_ch != "Vertex-global"
+    region_mult = 1.1 if is_non_global else 1.0
+    ts = time.time() if now_ts is None else now_ts
+    is_2026_promo = time.gmtime(ts).tm_year < 2027
+
+    if "argon" in m_low or "carbon" in m_low:
+        base = (4.00, 20.00, 0.20)
+    elif "neon" in m_low:
+        base = (3.00, 15.00, 0.15)
+    elif "hydrogen" in m_low:
+        base = (1.50, 7.50, 0.075)
+    elif any(v in m_low for v in ("3.8", "3.7", "3.6")) and "flash" in m_low:
+        base = (0.75, 3.75, 0.075) if is_2026_promo else (1.50, 7.50, 0.15)
+    elif "lite" in m_low and any(v in m_low for v in ("3.5", "3.1", "gemini-3")):
+        base = (0.25, 1.50, 0.025)
+    elif "3.5" in m_low and "flash" in m_low:
+        base = (1.50, 9.00, 0.15)
+    elif "gemini-3" in m_low and "flash" in m_low:
+        base = (0.50, 3.00, 0.05)
+    elif ("3.1" in m_low or "gemini-3" in m_low) and "pro" in m_low:
+        base = (2.00, 12.00, 0.20) if in_tok <= 200000 else (4.00, 18.00, 0.40)
+    elif "lite" in m_low:
+        return (0.10, 0.40, 0.01)
+    elif "2.0" in m_low and "flash" in m_low:
+        return (0.15, 0.60, 0.0375)
+    elif "flash" in m_low:
+        return (0.30, 2.50, 0.03)
+    else:
+        return (1.25, 10.00, 0.125) if in_tok <= 200000 else (2.50, 15.00, 0.25)
+
+    return (base[0] * region_mult, base[1] * region_mult, base[2] * region_mult)
+
+
 def record_usage_and_cost(
     key_item: Dict[str, Any],
     model_name: str,
@@ -2114,25 +2155,14 @@ def record_usage_and_cost(
         return
 
     billable_in = max(0, in_tok - cached_tok)
-    m_low = (model_name or "").lower()
 
     if used_ch == "AIStudio":
         # 普通 AI Studio 通道走的是免费额度，不消耗 GCP 赠金
         cost_usd = 0.0
     else:
-        # Vertex 赠金通道按 Google 官方单价计算 (美元 / 百万 Tokens)
-        if "lite" in m_low:
-            in_rate, out_rate = 0.075, 0.30
-        elif "flash" in m_low or "hydrogen" in m_low:
-            in_rate = 0.15
-            out_rate = 0.60
-        else:
-            # Pro / Ultra / Gemini-4 (Argon / Carbon / Neon 等高级模型)
-            if in_tok <= 200000:
-                in_rate, out_rate = 1.25, 10.00
-            else:
-                in_rate, out_rate = 2.50, 15.00
-        cost_usd = (billable_in * in_rate + cached_tok * (in_rate * 0.25) + total_out * out_rate) / 1_000_000.0
+        # Vertex 赠金通道按 Google 官方分模型单价及节点地区溢价计算 (美元 / 百万 Tokens)
+        in_rate, out_rate, cache_rate = get_vertex_pricing_rates(model_name, used_ch, in_tok)
+        cost_usd = (billable_in * in_rate + cached_tok * cache_rate + total_out * out_rate) / 1_000_000.0
 
     key_item["last_cost_usd"] = round(cost_usd, 6)
     key_item["last_tokens"] = f"入{in_tok}/出{total_out}"
