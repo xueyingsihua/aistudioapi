@@ -14,11 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Res
 from fastapi.middleware.cors import CORSMiddleware
 
 DATA_FILE = "config_data.json"
-APP_VERSION = "2026.12.13"
+APP_VERSION = "2026.12.23"
 APP_CHANGELOG: List[str] = [
-    "升级 Vertex AI 实时计费表至 2026 年 12 月最新官方单价：精确区分 gemini-4-argon/carbon（$4/$20）、neon（$3/$15）、hydrogen（$1.5/$7.5）、3.1-pro（$2/$12）及 3.8/3.7-flash 促销/标准价自动切换",
-    "自动识别 Vertex 非 Global 地区节点 +10% 区域溢价（如 asia-southeast1、us-central1 等），并修正各代模型缓存读取折扣（Gemini 4 为 5%、Gemini 3/2.5 为 10%）",
-    "保留 Key 轮询池拖拽/⬆️⬇️排序、JSON 凭证上传识别与防误扣赠金保护",
+    "新增 Gemini Helium（gemini-helium）免费层级支持：自动归入【⚡ 免费/Flash池】并纳入「🛡️ 防误扣赠金保护」，避免使用 helium 时误扣【💎 赠金/Pro池】赠金",
+    "将 gemini-helium 加入保底模型列表与免费轻量接力链，同时在 Vertex AI 计费表中补齐 gemini-helium 单价（Global $1.50/$7.50，缓存读 $0.075，非 Global +10%）",
+    "碳/氖/氢/氦/氩等元素系模型均按关键词匹配，兼容带 4（gemini-4-*）与不带 4（gemini-helium 等）命名",
 ]
 UPDATE_CHECK_REPO = os.getenv("UPDATE_CHECK_REPO", "xueyingsihua/aistudioapi").strip()
 UPDATE_CHECK_BRANCH = os.getenv("UPDATE_CHECK_BRANCH", "main").strip()
@@ -44,6 +44,7 @@ VERTEX_REGIONS: List[Tuple[str, str]] = [
 ]
 
 FLASH_FALLBACK_CHAIN: List[str] = [
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
@@ -83,7 +84,7 @@ def build_model_cascade(model_name: str, enabled: bool) -> List[str]:
     low = clean.lower()
     if any(blk in low for blk in ("pro", "ultra", "embedding", "image", "tts", "aqa", "gemma")):
         return [clean]
-    if "flash" not in low and "lite" not in low and "hydrogen" not in low:
+    if "flash" not in low and "lite" not in low and "hydrogen" not in low and "helium" not in low:
         return [clean]
     out = [clean]
     seen = {low}
@@ -1004,9 +1005,9 @@ class KeyPool:
         m = (model_name or "").lower().strip()
         if not m:
             return False
-        if "flash" in m or "lite" in m or "hydrogen" in m or "embedding" in m or "aqa" in m or "gemma" in m:
+        if "flash" in m or "lite" in m or "hydrogen" in m or "helium" in m or "embedding" in m or "aqa" in m or "gemma" in m:
             return False
-        # 除 Flash / Lite / Hydrogen 以外的所有模型（包括 pro、ultra、thinking 以及 gemini-4-carbon / argon / neon 等高级模型）一律优先走 💎 赠金/Pro池
+        # 除 Flash / Lite / Helium / Hydrogen 以外的所有模型（包括 pro、ultra、thinking 以及 carbon / argon / neon 等高级模型）一律优先走 💎 赠金/Pro池
         return True
 
     def get_candidates_for_model(self, model_name: str = "") -> List[Dict[str, Any]]:
@@ -1938,10 +1939,11 @@ def gemini_resp_to_openai(gemini_data: Dict[str, Any], model_name: str) -> Dict[
 
 # ==================== 1. OpenAI 兼容接口 (底层全走原生通道，100% 兼容 GCLI: / AQ. / AIza 密钥) ====================
 DEFAULT_FULL_MODELS = [
-    ("gemini-4-argon", "Gemini 4 Argon (Preview)"),
-    ("gemini-4-carbon", "Gemini 4 Carbon (Preview)"),
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Preview)"),
-    ("gemini-4-neon", "Gemini 4 Neon (Preview)"),
+    ("gemini-helium", "Gemini Helium"),
+    ("gemini-4-argon", "Gemini Argon (Vertex)"),
+    ("gemini-4-carbon", "Gemini Carbon"),
+    ("gemini-4-hydrogen", "Gemini Hydrogen"),
+    ("gemini-4-neon", "Gemini Neon"),
     ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
     ("gemini-3.1-pro-preview-customtools", "Gemini 3.1 Pro Preview CustomTools"),
     ("gemini-3.1-pro", "Gemini 3.1 Pro"),
@@ -2112,7 +2114,7 @@ def get_vertex_pricing_rates(
         base = (4.00, 20.00, 0.20)
     elif "neon" in m_low:
         base = (3.00, 15.00, 0.15)
-    elif "hydrogen" in m_low:
+    elif "hydrogen" in m_low or "helium" in m_low:
         base = (1.50, 7.50, 0.075)
     elif any(v in m_low for v in ("3.8", "3.7", "3.6")) and "flash" in m_low:
         base = (0.75, 3.75, 0.075) if is_2026_promo else (1.50, 7.50, 0.15)
@@ -3191,11 +3193,11 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
       <label style="display:flex;align-items:flex-start;gap:8px;font-size:14px;cursor:pointer;margin-top:8px;">
         <input type="checkbox" id="flashFallbackToggle" onchange="toggleFlashFallback()" style="width:auto;margin:3px 0 0 0;">
-        <span>⚡ 开启 Flash 高峰自动接力（当 4-hydrogen / 3.8 / 3.7 / 3.6 等轻量主力全池 503/429 时，自动顺延同系可用模型，不影响 Pro / Argon / Carbon / Neon）</span>
+        <span>⚡ 开启 Flash 高峰自动接力（当 gemini-helium / 4-hydrogen / 3.8 / 3.7 / 3.6 等轻量主力全池 503/429 时，自动顺延同系可用模型，不影响 Pro / Argon / Carbon / Neon）</span>
       </label>
       <label style="display:flex;align-items:flex-start;gap:8px;font-size:14px;cursor:pointer;margin-top:8px;">
         <input type="checkbox" id="freeExcludeProToggle" onchange="toggleFreeExcludePro()" style="width:auto;margin:3px 0 0 0;">
-        <span>🛡️ 防误扣赠金保护：免费模型（4-hydrogen / Flash / Lite）严禁回退消耗【💎 赠金/Pro池】，仅使用免费小号（强烈推荐开启）</span>
+        <span>🛡️ 防误扣赠金保护：免费模型（gemini-helium / 4-hydrogen / Flash / Lite）严禁回退消耗【💎 赠金/Pro池】，仅使用免费小号（强烈推荐开启）</span>
       </label>
     </div>
 
